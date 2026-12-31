@@ -1,6 +1,6 @@
 import type { PutSettingsRequest } from '@goal-tracker/shared/api'
 import { createInvalidInputError } from '../errors.ts'
-import { parseJsonObject, parseText, readRequired } from '../parsing.ts'
+import { parseJsonObject, parseText, readRequired, readVersionOrNull, VERSION_FIELD } from '../parsing.ts'
 import type { FieldParser } from '../parsing.ts'
 
 const MAX_TIME_ZONE_LENGTH = 64
@@ -25,6 +25,6 @@ const parseTimeZone: FieldParser<string> = (value, label) => {
 }
 
 export function parsePutSettings(text: string | undefined): PutSettingsRequest {
-  const raw = parseJsonObject(text, ['timezone'])
-  return { timezone: readRequired(raw, 'timezone', parseTimeZone) }
+  const raw = parseJsonObject(text, [VERSION_FIELD, 'timezone'])
+  return { ...readVersionOrNull(raw), timezone: readRequired(raw, 'timezone', parseTimeZone) }
 }

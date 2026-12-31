@@ -17,11 +17,18 @@ import { buildGoalView } from '../goal-view.ts'
 import { applyChanges } from '../patch.ts'
 import { checkPrice, loadPriceViews } from '../prices.ts'
 import { insertGoal, replaceBucket, replaceGoal } from '../repository.ts'
-import { parseCompleteGoal, parseConnectGoal, parseCreateGoal, parseUpdateGoal } from '../requests/goals.ts'
+import {
+  parseCancelGoal,
+  parseCompleteGoal,
+  parseConnectGoal,
+  parseCreateGoal,
+  parseUpdateGoal,
+} from '../requests/goals.ts'
 import { sortEntriesNewestFirst, sortOldestFirst } from '../sorting.ts'
 import { WriteConflictError } from '../store.ts'
 import { findDateInTimeZone } from '../time.ts'
 import { findUpdateTime } from '../update-time.ts'
+import { assertSameDetails, assertVersion, needsWrite } from '../versions.ts'
 import { loadSettings } from './settings.ts'
 
 const RECENT_ENTRY_COUNT = 10
@@ -61,10 +68,12 @@ async function loadGoalForView(ctx: RequestContext, goal: Goal): Promise<BucketR
   return { goal: await refreshClosedGoal(ctx, goal, bucket), bucket, entries }
 }
 
-async function requireOpenGoal(ctx: RequestContext): Promise<Goal> {
-  const goal = await requireGoal(ctx, readParam(ctx, 'goal_id'))
+function requireRequestedGoal(ctx: RequestContext): Promise<Goal> {
+  return requireGoal(ctx, readParam(ctx, 'goal_id'))
+}
+
+function assertOpen(goal: Goal): void {
   if (isGoalClosed(goal)) throw createConflictError('goal_closed', 'This goal is closed, so it is read-only.')
-  return goal
 }
 
 async function requireFreeBucket(ctx: RequestContext, bucketId: string, goalId?: string): Promise<Bucket> {
@@ -98,7 +107,7 @@ async function connectToBucket(
 }
 
 async function commitGoalAndBucket(ctx: RequestContext, previous: GoalWithBucket, next: GoalWithBucket): Promise<void> {
-  await ctx.deps.repo.commit([replaceGoal(previous.goal, next.goal), replaceBucket(previous.bucket, next.bucket)])
+  await ctx.save([replaceGoal(previous.goal, next.goal), replaceBucket(previous.bucket, next.bucket)])
 }
 
 // Closed goals get no price: the badge means nothing on them.
@@ -119,6 +128,11 @@ async function addPrices(ctx: RequestContext, views: readonly GoalView[]): Promi
 async function addPrice(ctx: RequestContext, view: GoalView): Promise<GoalView> {
   const [pricedView = view] = await addPrices(ctx, [view])
   return pricedView
+}
+
+async function buildFreshView(ctx: RequestContext, goal: Goal): Promise<GoalView> {
+  const view = await loadGoalForView(ctx, goal)
+  return addPrice(ctx, buildGoalView(view.goal, view.bucket, view.entries, await loadToday(ctx)))
 }
 
 export const listGoals: RouteHandler = async (ctx) => {
@@ -150,40 +164,50 @@ export const getGoal: RouteHandler = async (ctx) => {
 }
 
 export const createGoal: RouteHandler = async (ctx) => {
-  const { bucket_id: bucketId, ...fields } = parseCreateGoal(ctx.body)
+  const request = parseCreateGoal(ctx.body)
+  const saved = await ctx.deps.repo.getGoal(ctx.userId, request.goal_id)
+  if (saved !== null) {
+    assertSameDetails(saved, request, ['name', 'target_amount', 'target_date', 'linked_item', 'bucket_id'])
+    return { status: 200, body: await buildFreshView(ctx, saved) }
+  }
+  const { bucket_id: bucketId, ...fields } = request
   const today = await loadToday(ctx)
   const plannedGoal: Goal = {
     ...fields,
-    goal_id: ctx.deps.newId(),
     user_id: ctx.userId,
     status: 'planned',
     created_at: ctx.now,
     updated_at: ctx.now,
   }
   if (bucketId === undefined) {
-    await ctx.deps.repo.commit([insertGoal(plannedGoal)])
+    await ctx.save([insertGoal(plannedGoal)])
     return { status: 201, body: await addPrice(ctx, buildGoalView(plannedGoal, null, [], today)) }
   }
   const freeBucket = await requireFreeBucket(ctx, bucketId)
   const updateTime = findUpdateTime(ctx.now, freeBucket)
   const { goal, bucket, entries } = await connectToBucket(ctx, plannedGoal, freeBucket, today, updateTime)
-  await ctx.deps.repo.commit([insertGoal(goal), replaceBucket(freeBucket, bucket)])
+  await ctx.save([insertGoal(goal), replaceBucket(freeBucket, bucket)])
   return { status: 201, body: await addPrice(ctx, buildGoalView(goal, bucket, entries, today)) }
 }
 
 export const updateGoal: RouteHandler = async (ctx) => {
-  const changes = parseUpdateGoal(ctx.body)
-  const goal = await requireOpenGoal(ctx)
+  const { expected_updated_at: expectedUpdatedAt, ...changes } = parseUpdateGoal(ctx.body)
+  const goal = await requireRequestedGoal(ctx)
+  if (!needsWrite(goal, expectedUpdatedAt, changes)) return { status: 200, body: await buildFreshView(ctx, goal) }
+  assertOpen(goal)
   const updatedGoal = applyChanges(goal, { ...changes, updated_at: findUpdateTime(ctx.now, goal) })
-  await ctx.deps.repo.commit([replaceGoal(goal, updatedGoal)])
-  const view = await loadGoalForView(ctx, updatedGoal)
-  const updatedView = buildGoalView(view.goal, view.bucket, view.entries, await loadToday(ctx))
-  return { status: 200, body: await addPrice(ctx, updatedView) }
+  await ctx.save([replaceGoal(goal, updatedGoal)])
+  return { status: 200, body: await buildFreshView(ctx, updatedGoal) }
 }
 
 export const connectGoal: RouteHandler = async (ctx) => {
-  const { bucket_id: bucketId } = parseConnectGoal(ctx.body)
-  const plannedGoal = await requireOpenGoal(ctx)
+  const { expected_updated_at: expectedUpdatedAt, bucket_id: bucketId } = parseConnectGoal(ctx.body)
+  const plannedGoal = await requireRequestedGoal(ctx)
+  if (plannedGoal.status === 'active' && plannedGoal.bucket_id === bucketId) {
+    return { status: 200, body: await buildFreshView(ctx, plannedGoal) }
+  }
+  assertOpen(plannedGoal)
+  assertVersion(plannedGoal, expectedUpdatedAt)
   if (plannedGoal.status !== 'planned') {
     throw createConflictError('goal_not_planned', 'This goal already has a bucket.')
   }
@@ -196,8 +220,12 @@ export const connectGoal: RouteHandler = async (ctx) => {
 }
 
 export const completeGoal: RouteHandler = async (ctx) => {
-  const { allow_unknown_price: isUnknownPriceAllowed = false } = parseCompleteGoal(ctx.body)
-  const goal = await requireOpenGoal(ctx)
+  const { expected_updated_at: expectedUpdatedAt, allow_unknown_price: isUnknownPriceAllowed = false } =
+    parseCompleteGoal(ctx.body)
+  const goal = await requireRequestedGoal(ctx)
+  if (goal.status === 'completed') return { status: 200, body: await buildFreshView(ctx, goal) }
+  assertOpen(goal)
+  assertVersion(goal, expectedUpdatedAt)
   if (goal.status !== 'active') {
     throw createConflictError('goal_not_active', 'Connect a bucket before completing this goal.')
   }
@@ -221,11 +249,16 @@ export const completeGoal: RouteHandler = async (ctx) => {
 }
 
 export const cancelGoal: RouteHandler = async (ctx) => {
-  const goal = await requireOpenGoal(ctx)
+  const { expected_updated_at: expectedUpdatedAt } = parseCancelGoal(ctx.body)
+  const goal = await requireRequestedGoal(ctx)
+  if (goal.status === 'cancelled') return { status: 200, body: await buildFreshView(ctx, goal) }
+  assertOpen(goal)
+  // Without this, an old screen that shows a planned goal could cancel it after it got a bucket and money.
+  assertVersion(goal, expectedUpdatedAt)
   const today = await loadToday(ctx)
   if (goal.status === 'planned') {
     const cancelledGoal = cancelPlannedGoal(goal, findUpdateTime(ctx.now, goal))
-    await ctx.deps.repo.commit([replaceGoal(goal, cancelledGoal)])
+    await ctx.save([replaceGoal(goal, cancelledGoal)])
     return { status: 200, body: buildGoalView(cancelledGoal, null, [], today) }
   }
   const held = await loadHeldBucket(ctx, goal)

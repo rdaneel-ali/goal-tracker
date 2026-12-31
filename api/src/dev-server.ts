@@ -1,33 +1,42 @@
-import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import { createHandler } from './app.ts'
 import type { ApiEvent } from './app.ts'
+import { createAwsDeps } from './aws-deps.ts'
+import { isFromThisMachine } from './dev-access.ts'
 import { createDevPriceWatch } from './dev-price-watch.ts'
 import { seedDevData } from './dev-seed.ts'
 import type { ApiCall } from './dev-seed.ts'
 import { MemoryStore } from './memory-store.ts'
 import { Repository } from './repository.ts'
 
-// Local development only: an in-memory store, a stubbed admin sign-in, a stand-in
-// Price Watch and sample data. Never bundled for Lambda.
+// Local development only, with a stubbed admin sign-in. Never bundled for Lambda.
+// With TABLE_NAME set (in api/.env), it uses the real table and the real Price Watch, and what you save stays.
+// Without it, an in-memory store, a stand-in Price Watch and sample data, all gone when it stops.
 const LOCAL_USER = 'local-user'
 // A blank PORT counts as unset.
+const tableName = process.env['TABLE_NAME'] || undefined
 const port = Number(process.env['PORT'] || 3001)
 
 // Set only while seeding, to give the sample data a history.
 let seedMoment: Date | undefined
 
 const handleEvent = createHandler({
-  repo: new Repository(new MemoryStore()),
+  ...(tableName === undefined
+    ? { repo: new Repository(new MemoryStore()), priceWatch: createDevPriceWatch() }
+    : createAwsDeps(tableName)),
   clock: () => seedMoment ?? new Date(),
-  newId: () => randomUUID(),
-  priceWatch: createDevPriceWatch(),
 })
 
-function buildEvent(method: string, path: string, body: string | undefined): ApiEvent {
+function buildEvent(method: string, url: string, body: string | undefined): ApiEvent {
+  const { pathname, searchParams } = new URL(url, 'http://localhost')
   const claims = { sub: LOCAL_USER, 'cognito:groups': ['admin'] }
-  return { rawPath: path, body, requestContext: { http: { method }, authorizer: { jwt: { claims } } } }
+  return {
+    rawPath: pathname,
+    queryStringParameters: Object.fromEntries(searchParams),
+    body,
+    requestContext: { http: { method }, authorizer: { jwt: { claims } } },
+  }
 }
 
 async function readRequestBody(request: IncomingMessage): Promise<string | undefined> {
@@ -45,21 +54,25 @@ const callSeedApi: ApiCall = async (method, path, body) => {
   return response.body === undefined ? undefined : (JSON.parse(response.body) as unknown)
 }
 
-await seedDevData(
-  callSeedApi,
-  (moment) => {
-    seedMoment = moment
-  },
-  new Date(),
-)
-seedMoment = undefined
+if (tableName === undefined) {
+  await seedDevData(
+    callSeedApi,
+    (moment) => {
+      seedMoment = moment
+    },
+    new Date(),
+  )
+  seedMoment = undefined
+}
 
 createServer((request, response) => {
+  if (!isFromThisMachine(request.headers)) {
+    response.writeHead(403)
+    response.end()
+    return
+  }
   void readRequestBody(request)
-    .then((body) => {
-      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
-      return handleEvent(buildEvent(request.method ?? 'GET', pathname, body))
-    })
+    .then((body) => handleEvent(buildEvent(request.method ?? 'GET', request.url ?? '/', body)))
     .then((result) => {
       response.writeHead(result.statusCode, result.headers)
       response.end(result.body)
@@ -70,5 +83,6 @@ createServer((request, response) => {
       response.end()
     })
 }).listen(port, 'localhost', () => {
-  console.log(`Goal Tracker API (in-memory, signed in as ${LOCAL_USER}) on http://localhost:${port}`)
+  const storage = tableName === undefined ? 'in-memory sample data' : `DynamoDB table ${tableName}`
+  console.log(`Goal Tracker API (${storage}, signed in as ${LOCAL_USER}) on http://localhost:${port}`)
 })

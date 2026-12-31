@@ -453,8 +453,13 @@ test('closed goals are read-only', async () => {
   const planned = await addGoal(app)
   await app.call('POST', `/api/goals/${planned.goal.goal_id}/cancel`)
   const { bucket_id: freeBucketId } = await app.addBucket('Free')
-  for (const goalId of [completed.goalId, cancelled.goalId, planned.goal.goal_id]) {
+  for (const [goalId, closingAction] of [
+    [completed.goalId, '/complete'],
+    [cancelled.goalId, '/cancel'],
+    [planned.goal.goal_id, '/cancel'],
+  ] as const) {
     for (const [method, path, body] of listGoalWrites(goalId, freeBucketId)) {
+      if (path.endsWith(closingAction)) continue // a repeat, not a change
       const result = await app.call(method, path, body)
       assert.equal(result.status, 409, `${method} ${path}`)
       assert.equal(readErrorCode(result), 'goal_closed', `${method} ${path}`)

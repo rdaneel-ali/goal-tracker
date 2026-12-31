@@ -13,7 +13,9 @@ test('saved settings keep the zone name as sent, can be replaced, and stay with 
   const app = createTestApp()
   await app.call('PUT', '/api/settings', { timezone: 'Europe/Paris' })
   const saved = await app.call('PUT', '/api/settings', { timezone: 'Asia/Kolkata' })
-  const expected = { user_id: USER, timezone: 'Asia/Kolkata', currency: 'USD' }
+  // One millisecond later, so the second save has its own version.
+  const updatedAt = '2026-11-11T20:00:00.001Z'
+  const expected = { user_id: USER, timezone: 'Asia/Kolkata', currency: 'USD', updated_at: updatedAt }
   assert.deepEqual(saved.body, expected)
   assert.deepEqual((await app.call('GET', '/api/settings')).body, expected)
   const others = await app.call<{ timezone: string }>('GET', '/api/settings', undefined, OTHER_USER)

@@ -1,13 +1,15 @@
 import type { ApiError } from '@goal-tracker/shared/api'
 import { isAdmin } from './admin.ts'
 import type { Deps } from './context.ts'
-import { createConflictError, createForbiddenError, HttpError } from './errors.ts'
+import { createEditConflictError, createForbiddenError, createSaveUnknownError, HttpError } from './errors.ts'
 import { findRoute } from './router.ts'
-import { WriteConflictError } from './store.ts'
+import { NotSavedError, WriteConflictError } from './store.ts'
+import type { WriteOperation } from './store.ts'
 
 // The slice of an API Gateway HTTP API (payload format 2.0) event this API reads.
 export interface ApiEvent {
   rawPath: string
+  queryStringParameters?: Record<string, string | undefined> | undefined
   body?: string | undefined
   isBase64Encoded?: boolean | undefined
   requestContext: {
@@ -47,15 +49,16 @@ function buildErrorResponse(error: HttpError): ApiResponse {
   return buildResponse(error.status, body)
 }
 
-function convertToHttpError(error: unknown, method: string): HttpError {
+function convertToHttpError(error: unknown, method: string, mayBeSaved: boolean): HttpError {
   if (error instanceof HttpError) return error
-  if (error instanceof WriteConflictError) {
-    return createConflictError('edit_conflict', 'This changed while you were working on it. Reload and try again.')
-  }
+  if (error instanceof WriteConflictError) return createEditConflictError()
   // Log what failed, never the request, and send the client nothing about it.
   console.error('Unhandled error', error instanceof Error ? error.stack : 'unknown')
+  if (mayBeSaved) return createSaveUnknownError()
   const message =
-    method === 'GET' ? "This couldn't be loaded. Nothing was changed. Try again." : 'Something went wrong.'
+    method === 'GET'
+      ? "This couldn't be loaded. Nothing was changed. Try again."
+      : "This couldn't be finished, so nothing was saved. Try again."
   return new HttpError(500, 'internal', message)
 }
 
@@ -74,6 +77,16 @@ function readBody(event: ApiEvent): string | undefined {
 export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiResponse> {
   return async (event) => {
     const { method } = event.requestContext.http
+    let mayBeSaved = false
+    const save = async (operations: readonly WriteOperation[]): Promise<void> => {
+      mayBeSaved = true
+      try {
+        await deps.repo.commit(operations)
+      } catch (e) {
+        if (e instanceof NotSavedError) mayBeSaved = false
+        throw e
+      }
+    }
     try {
       const { handler, pattern, params, isAdminOnly } = findRoute(method, event.rawPath)
       const userId = readUserId(event)
@@ -85,13 +98,15 @@ export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiRespo
         userId,
         now: deps.clock().toISOString(),
         params,
+        query: event.queryStringParameters ?? {},
+        save,
         body: readBody(event),
       })
       const response = buildResponse(result.status, result.body)
       warnIfLarge(response, `${method} ${pattern}`)
       return response
     } catch (e) {
-      return buildErrorResponse(convertToHttpError(e, method))
+      return buildErrorResponse(convertToHttpError(e, method, mayBeSaved))
     }
   }
 }

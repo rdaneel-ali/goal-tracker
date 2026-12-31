@@ -1,6 +1,7 @@
-import type { BucketView, GoalView } from '@goal-tracker/shared/api'
+import { randomUUID } from 'node:crypto'
+import type { GoalView } from '@goal-tracker/shared/api'
 import { MILLISECONDS_PER_DAY } from '@goal-tracker/shared/dates'
-import type { Cents, EntryType } from '@goal-tracker/shared/types'
+import type { Cents, EntryType, Goal } from '@goal-tracker/shared/types'
 import { DEFAULT_TIME_ZONE } from './handlers/settings.ts'
 import { findDateInTimeZone } from './time.ts'
 
@@ -16,18 +17,21 @@ export async function seedDevData(call: ApiCall, setClock: (moment: Date) => voi
   const travelToDaysAgo = (days: number) => {
     setClock(findMomentFromNow(-days))
   }
-  const createBucket = async (name: string): Promise<string> =>
-    ((await call('POST', '/api/buckets', { name })) as BucketView).bucket.bucket_id
-  const createGoal = async (body: object): Promise<string> =>
-    ((await call('POST', '/api/goals', body)) as GoalView).goal.goal_id
+  const createBucket = async (name: string): Promise<string> => {
+    const bucketId = randomUUID()
+    await call('POST', '/api/buckets', { bucket_id: bucketId, name })
+    return bucketId
+  }
+  const createGoal = async (fields: object): Promise<Goal> =>
+    ((await call('POST', '/api/goals', { goal_id: randomUUID(), ...fields })) as GoalView).goal
   const addEntry = async (bucketId: string, type: EntryType, amount: Cents, daysAgo: number, note: string) => {
     travelToDaysAgo(daysAgo)
     const date = findDateFromToday(-daysAgo)
-    await call('POST', `/api/buckets/${bucketId}/entries`, { type, amount, date, note })
+    await call('POST', `/api/buckets/${bucketId}/entries`, { entry_id: randomUUID(), type, amount, date, note })
   }
 
   travelToDaysAgo(90)
-  await call('PUT', '/api/settings', { timezone: DEFAULT_TIME_ZONE })
+  await call('PUT', '/api/settings', { expected_updated_at: null, timezone: DEFAULT_TIME_ZONE })
   await call('POST', '/api/connectors', {
     type: 'price_watch',
     name: 'Price Watch',
@@ -38,14 +42,16 @@ export async function seedDevData(call: ApiCall, setClock: (moment: Date) => voi
 
   // Completed, with a leftover that stays in the bucket.
   const headphoneBucketId = await createBucket('Fun money')
-  const headphoneGoalId = await createGoal({
+  const headphoneGoal = await createGoal({
     bucket_id: headphoneBucketId,
     name: 'Headphones',
     target_amount: 24_900,
   })
   for (const daysAgo of [84, 56, 28]) await addEntry(headphoneBucketId, 'deposit', 10_000, daysAgo, 'Monthly saving')
   travelToDaysAgo(20)
-  await call('POST', `/api/goals/${headphoneGoalId}/complete`)
+  await call('POST', `/api/goals/${headphoneGoal.goal_id}/complete`, {
+    expected_updated_at: headphoneGoal.updated_at,
+  })
   await addEntry(headphoneBucketId, 'withdrawal', 25_800, 19, 'Bought headphones')
 
   // On track, and a head start means it already covers the best price.

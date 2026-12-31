@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createTestApp, LATER_TIME, makeEvent, OTHER_USER, readErrorCode, USER } from './helpers.ts'
+import { createTestApp, LATER_TIME, makeEvent, OTHER_USER, readErrorCode, UNKNOWN_ID, USER } from './helpers.ts'
 
 test('every response sends Cache-Control: no-store, errors and 204s included', async () => {
   const app = createTestApp()
@@ -89,7 +89,7 @@ test('records belong to the token subject, and a user_id in the body is refused'
 
 test('a base64 body is decoded', async () => {
   const app = createTestApp()
-  const body = Buffer.from(JSON.stringify({ name: 'Encodé' })).toString('base64')
+  const body = Buffer.from(JSON.stringify({ bucket_id: UNKNOWN_ID, name: 'Encodé' })).toString('base64')
   const response = await app.handleEvent({ ...makeEvent('POST', '/api/buckets', body), isBase64Encoded: true })
   assert.equal(response.statusCode, 201)
   assert.match(response.body ?? '', /Encodé/)

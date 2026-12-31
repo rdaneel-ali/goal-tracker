@@ -78,7 +78,7 @@ test('create stores one connector and lists it; a second is 409 connector_exists
   })
   assert.deepEqual((await app.callAdmin('GET', PATH)).body, [created.body])
   assert.deepEqual(await app.store.get({ pk: 'CONFIG', sk: 'CONNECTOR#price_watch' }), created.body)
-  const second = await app.callAdmin('POST', PATH, NEW_CONNECTOR)
+  const second = await app.callAdmin('POST', PATH, { ...NEW_CONNECTOR, name: 'Another' })
   assert.equal(second.status, 409)
   assert.equal(readErrorCode(second), 'connector_exists')
 })

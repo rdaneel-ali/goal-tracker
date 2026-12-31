@@ -1,7 +1,7 @@
-import { isIsoDate } from '@goal-tracker/shared/dates'
+import { isIsoDate, parseTimestampToMilliseconds } from '@goal-tracker/shared/dates'
 import { isCents } from '@goal-tracker/shared/money'
 import { isWatchId } from '@goal-tracker/shared/price-watch'
-import type { Cents, IsoDate } from '@goal-tracker/shared/types'
+import type { Cents, IsoDate, IsoTimestamp } from '@goal-tracker/shared/types'
 import { createInvalidInputError } from './errors.ts'
 
 // $100 million. Keeps a bucket's running balance far inside the safe integer range.
@@ -12,6 +12,8 @@ export const MAX_NOTE_LENGTH = 1000
 const MIN_DATE: IsoDate = '2000-01-01'
 const MAX_DATE: IsoDate = '2199-12-31'
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export const VERSION_FIELD = 'expected_updated_at'
 
 export type RawObject = Record<string, unknown>
 export type FieldParser<T> = (value: unknown, label: string) => T
@@ -42,9 +44,12 @@ export function parseJsonObject(text: string | undefined, allowedKeys: readonly 
   return parseKnownObject(parsed, allowedKeys)
 }
 
+// Every edit also takes the version it was made from: see readVersion.
 export function parsePatchObject(text: string | undefined, allowedKeys: readonly string[]): RawObject {
-  const raw = parseJsonObject(text, allowedKeys)
-  if (Object.keys(raw).length === 0) throw createInvalidInputError('Request body must include at least one field')
+  const raw = parseJsonObject(text, [...allowedKeys, VERSION_FIELD])
+  if (!allowedKeys.some((key) => Object.hasOwn(raw, key))) {
+    throw createInvalidInputError('Request body must include at least one field to change')
+  }
   return raw
 }
 
@@ -66,6 +71,24 @@ export function readClearable<K extends string, T>(raw: RawObject, key: K, parse
 export const parseId: FieldParser<string> = (value, label) => {
   if (typeof value !== 'string' || !ID_PATTERN.test(value)) throw createInvalidInputError(`${label} is not a valid ID`)
   return value
+}
+
+const parseTimestamp: FieldParser<IsoTimestamp> = (value, label) => {
+  if (typeof value !== 'string' || parseTimestampToMilliseconds(value) === null) {
+    throw createInvalidInputError(`${label} must be the updated_at of the record you are changing`)
+  }
+  return value
+}
+
+// The version a write was made from. Required, so that leaving it out never means "overwrite whatever is there".
+export function readVersion(raw: RawObject): { expected_updated_at: IsoTimestamp } {
+  return { expected_updated_at: readRequired(raw, VERSION_FIELD, parseTimestamp) }
+}
+
+export function readVersionOrNull(raw: RawObject): { expected_updated_at: IsoTimestamp | null } {
+  const parse: FieldParser<IsoTimestamp | null> = (value, label) =>
+    value === null ? null : parseTimestamp(value, label)
+  return { expected_updated_at: readRequired(raw, VERSION_FIELD, parse) }
 }
 
 export function parseText(maxLength: number): FieldParser<string> {

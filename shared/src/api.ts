@@ -5,6 +5,12 @@ import type { Bucket, Cents, Connector, Entry, Goal, IsoDate, IsoTimestamp, Link
 // An object field such as linked_item is replaced whole, never merged.
 type Clearable<T> = T | null
 
+// The updated_at of the record as the app last read it. The API refuses the write if the record has changed since,
+// unless it already is what the request asks for, which is what a repeat of a save that worked finds.
+interface ExpectedVersion {
+  expected_updated_at: IsoTimestamp
+}
+
 export interface GoalStats {
   balance: Cents // the bucket's balance now; a closed goal shows final_balance instead
   remaining: Cents
@@ -60,59 +66,77 @@ export const ERROR_CODES = [
   'goal_closed',
   'connector_exists',
   'price_unknown', // completing needs a price that can't be checked; see CompleteGoalRequest
+  'already_saved', // this ID was saved before with other details, or was deleted since; reload
   'edit_conflict', // the record changed since it was read; reload and try again
   'try_again', // couldn't be finished for a passing reason, and nothing was recorded
   'price_watch_unavailable', // no good answer from Price Watch, which is not the same as no watches
+  'save_unknown', // it may have been saved; see SAVE_UNKNOWN_MESSAGE
   'internal',
 ] as const
 export type ErrorCode = (typeof ERROR_CODES)[number]
+
+// Also for the app to show when a save gets no answer from this API at all.
+export const SAVE_UNKNOWN_MESSAGE =
+  "We couldn't confirm this was saved, but it may have been. Try again: it won't be saved twice."
 
 export interface ApiError {
   error: { code: ErrorCode; message: string }
 }
 
-export type PutSettingsRequest = Pick<Settings, 'timezone'>
+export interface PutSettingsRequest extends Pick<Settings, 'timezone'> {
+  expected_updated_at: IsoTimestamp | null // null when the settings were never saved
+}
 
-export type CreateBucketRequest = Pick<Bucket, 'name' | 'notes'>
+// The app makes the ID of every record it creates and keeps it until the save succeeds, so sending a save again
+// returns the saved record instead of adding a second one.
+export type CreateBucketRequest = Pick<Bucket, 'bucket_id' | 'name' | 'notes'>
 
-export interface UpdateBucketRequest {
+export interface UpdateBucketRequest extends ExpectedVersion {
   name?: string
   notes?: Clearable<string>
 }
 
 // With bucket_id the goal starts active and connected; without it, planned.
-export type CreateGoalRequest = Pick<Goal, 'name' | 'target_amount' | 'target_date' | 'linked_item' | 'bucket_id'>
+export type CreateGoalRequest = Pick<
+  Goal,
+  'goal_id' | 'name' | 'target_amount' | 'target_date' | 'linked_item' | 'bucket_id'
+>
 
-export interface UpdateGoalRequest {
+export interface UpdateGoalRequest extends ExpectedVersion {
   name?: string
   target_amount?: Cents
   target_date?: Clearable<IsoDate>
   linked_item?: Clearable<LinkedItem>
 }
 
-export interface ConnectGoalRequest {
+export interface ConnectGoalRequest extends ExpectedVersion {
   bucket_id: string
 }
 
-// The body is optional. A completed goal's reason is permanent, so completing fails with price_unknown when the
+// A completed goal's reason is permanent, so completing fails with price_unknown when the
 // price could decide it and can't be checked. Sending true completes it anyway.
-export interface CompleteGoalRequest {
+export interface CompleteGoalRequest extends ExpectedVersion {
   allow_unknown_price?: boolean
 }
 
-// The bucket comes from the path: /api/buckets/:bucket_id/entries
-export type CreateEntryRequest = Pick<Entry, 'type' | 'amount' | 'date' | 'note'>
+export type CancelGoalRequest = ExpectedVersion
 
-export interface UpdateEntryRequest {
+// The bucket comes from the path: /api/buckets/:bucket_id/entries
+export type CreateEntryRequest = Pick<Entry, 'entry_id' | 'type' | 'amount' | 'date' | 'note'>
+
+export interface UpdateEntryRequest extends ExpectedVersion {
   type?: Entry['type']
   amount?: Cents
   date?: IsoDate
   note?: Clearable<string>
 }
 
+// Sent in the query string: a DELETE body isn't sure to arrive.
+export type DeleteEntryQuery = ExpectedVersion
+
 export type CreateConnectorRequest = Pick<Connector, 'type' | 'name' | 'base_url' | 'key_parameter' | 'enabled'>
 
-export interface UpdateConnectorRequest {
+export interface UpdateConnectorRequest extends ExpectedVersion {
   name?: string
   base_url?: string // a new address needs key_parameter too, even if the key stays the same
   key_parameter?: string

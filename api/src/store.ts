@@ -16,9 +16,17 @@ export type WriteOperation =
   | { type: 'put'; key: Key; item: StoredItem; condition?: Condition }
   | { type: 'delete'; key: Key; condition?: Condition }
 
-// Thrown when a transaction was rejected because the data changed since it was read, or because
-// another transaction was writing the same item. Nothing was written.
-export class WriteConflictError extends Error {
+// Thrown when a transaction was rejected, so it's certain that nothing was written. Any other failure of a
+// transaction leaves that open: it may have been written before the answer got lost.
+export class NotSavedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'NotSavedError'
+  }
+}
+
+// Rejected because the data changed since it was read, or because another transaction was writing the same item.
+export class WriteConflictError extends NotSavedError {
   constructor() {
     super('The data changed since it was read')
     this.name = 'WriteConflictError'
@@ -29,6 +37,6 @@ export interface Store {
   get(key: Key): Promise<StoredItem | null>
   // Every item under `pk` whose sort key starts with `skPrefix`, in sort key order.
   query(pk: string, skPrefix: string): Promise<StoredItem[]>
-  // All-or-nothing. Throws WriteConflictError when any condition fails.
+  // All-or-nothing. Throws WriteConflictError when any condition fails, and see NotSavedError for the rest.
   transact(operations: readonly WriteOperation[]): Promise<void>
 }

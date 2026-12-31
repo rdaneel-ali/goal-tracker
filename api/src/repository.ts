@@ -4,12 +4,19 @@ import type { Bucket, Connector, Entry, Goal, Settings } from '@goal-tracker/sha
 import type { Key, Store, WriteOperation } from './store.ts'
 import { assertUpdatedLater } from './update-time.ts'
 
+export type SavedSettings = Required<Settings>
+
+// Says which bucket an entry ID was saved to, and outlives the entry. An entry's own key holds its bucket, so
+// without this an ID could be saved again in another bucket, or after the entry was deleted.
+export type EntryIdRecord = Pick<Entry, 'entry_id' | 'user_id' | 'bucket_id' | 'created_at'>
+
 // Item layout (see the spec's DynamoDB table). Apart from the app-wide connector, every key starts with the
 // caller's user ID, so a lookup can only ever reach that user's own records.
 const SETTINGS_SK = 'SETTINGS'
 const BUCKET_PREFIX = 'BUCKET#'
 const GOAL_PREFIX = 'GOAL#'
 const ENTRY_PREFIX = 'ENTRY#'
+const ENTRY_ID_PREFIX = 'ENTRY_ID#'
 const PRICE_PREFIX = 'PRICE#'
 const CONNECTOR_KEY: Key = { pk: 'CONFIG', sk: 'CONNECTOR#price_watch' }
 
@@ -35,8 +42,24 @@ function buildEntryKey(userId: string, bucketId: string, entryId: string): Key {
   return { pk: buildUserPk(userId), sk: `${ENTRY_PREFIX}${bucketId}#${entryId}` }
 }
 
+function buildEntryIdKey(userId: string, entryId: string): Key {
+  return { pk: buildUserPk(userId), sk: `${ENTRY_ID_PREFIX}${entryId}` }
+}
+
 function assertSameKey(previous: Key, next: Key): void {
   if (previous.pk !== next.pk || previous.sk !== next.sk) throw new RangeError('A replaced record must keep its IDs')
+}
+
+export function insertSettings(settings: Settings): WriteOperation {
+  const key = buildSettingsKey(settings.user_id)
+  return { type: 'put', key, item: { ...settings }, condition: { type: 'not_exists' } }
+}
+
+export function replaceSettings(previous: SavedSettings, next: SavedSettings): WriteOperation {
+  assertUpdatedLater(previous, next)
+  const key = buildSettingsKey(previous.user_id)
+  assertSameKey(key, buildSettingsKey(next.user_id))
+  return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
 export function insertBucket(bucket: Bucket): WriteOperation {
@@ -65,9 +88,14 @@ export function replaceGoal(previous: Goal, next: Goal): WriteOperation {
   return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
-export function insertEntry(entry: Entry): WriteOperation {
-  const key = buildEntryKey(entry.user_id, entry.bucket_id, entry.entry_id)
-  return { type: 'put', key, item: { ...entry }, condition: { type: 'not_exists' } }
+export function insertEntry(entry: Entry): WriteOperation[] {
+  const { entry_id, user_id, bucket_id, created_at } = entry
+  const idRecord: EntryIdRecord = { entry_id, user_id, bucket_id, created_at }
+  const condition = { type: 'not_exists' } as const
+  return [
+    { type: 'put', key: buildEntryKey(user_id, bucket_id, entry_id), item: { ...entry }, condition },
+    { type: 'put', key: buildEntryIdKey(user_id, entry_id), item: { ...idRecord }, condition },
+  ]
 }
 
 export function removeEntry(entry: Entry): WriteOperation {
@@ -120,12 +148,8 @@ export class Repository {
     this.store = store
   }
 
-  async getSettings(userId: string): Promise<Settings | null> {
-    return (await this.store.get(buildSettingsKey(userId))) as Settings | null
-  }
-
-  async putSettings(settings: Settings): Promise<void> {
-    await this.store.transact([{ type: 'put', key: buildSettingsKey(settings.user_id), item: { ...settings } }])
+  async getSettings(userId: string): Promise<SavedSettings | null> {
+    return (await this.store.get(buildSettingsKey(userId))) as SavedSettings | null
   }
 
   async listBuckets(userId: string): Promise<Bucket[]> {
@@ -146,6 +170,10 @@ export class Repository {
 
   async getEntry(userId: string, bucketId: string, entryId: string): Promise<Entry | null> {
     return (await this.store.get(buildEntryKey(userId, bucketId, entryId))) as Entry | null
+  }
+
+  async getEntryIdRecord(userId: string, entryId: string): Promise<EntryIdRecord | null> {
+    return (await this.store.get(buildEntryIdKey(userId, entryId))) as EntryIdRecord | null
   }
 
   // One bucket's entries, in no useful order.
