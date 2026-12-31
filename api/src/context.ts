@@ -1,4 +1,4 @@
-import type { Bucket, IsoTimestamp } from '@goal-tracker/shared/types'
+import type { Bucket, Goal, IsoTimestamp } from '@goal-tracker/shared/types'
 import { createNotFoundError } from './errors.ts'
 import type { Repository } from './repository.ts'
 
@@ -34,4 +34,10 @@ export async function requireBucket(ctx: RequestContext, bucketId: string): Prom
   const bucket = await ctx.deps.repo.getBucket(ctx.userId, bucketId)
   if (bucket === null) throw createNotFoundError('Bucket not found.')
   return bucket
+}
+
+export async function requireGoal(ctx: RequestContext, goalId: string): Promise<Goal> {
+  const goal = await ctx.deps.repo.getGoal(ctx.userId, goalId)
+  if (goal === null) throw createNotFoundError('Goal not found.')
+  return goal
 }

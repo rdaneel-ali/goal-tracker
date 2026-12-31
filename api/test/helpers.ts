@@ -4,7 +4,7 @@ import { createHandler } from '../src/app.ts'
 import type { ApiEvent, ApiResponse } from '../src/app.ts'
 import { MemoryStore } from '../src/memory-store.ts'
 import { Repository } from '../src/repository.ts'
-import type { WriteOperation } from '../src/store.ts'
+import type { Key, StoredItem, WriteOperation } from '../src/store.ts'
 
 export const USER = 'user-a'
 export const OTHER_USER = 'user-b'
@@ -16,6 +16,27 @@ export const UNKNOWN_ID = '00000000-0000-4000-8000-0000000000ff'
 // Lets a test change the data between a handler's reads and its write, as a second tab would.
 export class RacingStore extends MemoryStore {
   beforeTransact: (() => Promise<unknown>) | undefined
+  // The same, but between two reads: runs once, after the first read whose sort key or prefix matches.
+  afterRead: { skPrefix: string; runRace: () => Promise<unknown> } | undefined
+
+  override async get(key: Key): Promise<StoredItem | null> {
+    const item = await super.get(key)
+    await this.runReadRace(key.sk)
+    return item
+  }
+
+  override async query(pk: string, skPrefix: string): Promise<StoredItem[]> {
+    const items = await super.query(pk, skPrefix)
+    await this.runReadRace(skPrefix)
+    return items
+  }
+
+  private async runReadRace(readKey: string): Promise<void> {
+    const race = this.afterRead
+    if (race === undefined || !readKey.startsWith(race.skPrefix)) return
+    this.afterRead = undefined
+    await race.runRace()
+  }
 
   override async transact(operations: readonly WriteOperation[]): Promise<void> {
     const runRace = this.beforeTransact

@@ -55,6 +55,7 @@ export const ERROR_CODES = [
   'forbidden',
   'bucket_not_available',
   'goal_not_planned',
+  'goal_not_active',
   'goal_closed',
   'connector_exists',
   'edit_conflict', // the record changed since it was read; reload and try again

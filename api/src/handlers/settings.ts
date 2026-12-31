@@ -2,7 +2,7 @@ import type { Settings } from '@goal-tracker/shared/types'
 import type { RequestContext, RouteHandler } from '../context.ts'
 import { parsePutSettings } from '../requests/settings.ts'
 
-const DEFAULT_TIME_ZONE = 'America/Los_Angeles'
+export const DEFAULT_TIME_ZONE = 'America/Los_Angeles'
 
 function buildSettings(userId: string, timezone: string): Settings {
   return { user_id: userId, timezone, currency: 'USD' }

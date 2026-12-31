@@ -1,0 +1,206 @@
+import type { GoalDetail } from '@goal-tracker/shared/api'
+import { calculateBalance } from '@goal-tracker/shared/balance'
+import {
+  cancelActiveGoal,
+  cancelPlannedGoal,
+  completeGoal as completeActiveGoal,
+  connectGoal as connectPlannedGoal,
+  isGoalClosed,
+} from '@goal-tracker/shared/lifecycle'
+import type { GoalWithBucket } from '@goal-tracker/shared/lifecycle'
+import type { BestResponse } from '@goal-tracker/shared/price-watch'
+import type { Bucket, Entry, Goal, IsoDate, IsoTimestamp } from '@goal-tracker/shared/types'
+import { readParam, requireBucket, requireGoal } from '../context.ts'
+import type { RequestContext, RouteHandler } from '../context.ts'
+import { createConflictError } from '../errors.ts'
+import { buildGoalView } from '../goal-view.ts'
+import { applyChanges } from '../patch.ts'
+import { insertGoal, replaceBucket, replaceGoal } from '../repository.ts'
+import { parseConnectGoal, parseCreateGoal, parseUpdateGoal } from '../requests/goals.ts'
+import { sortEntriesNewestFirst, sortOldestFirst } from '../sorting.ts'
+import { WriteConflictError } from '../store.ts'
+import { findDateInTimeZone } from '../time.ts'
+import { findUpdateTime } from '../update-time.ts'
+import { loadSettings } from './settings.ts'
+
+const RECENT_ENTRY_COUNT = 10
+
+interface BucketRecords {
+  bucket: Bucket | null
+  entries: Entry[]
+}
+
+async function loadToday(ctx: RequestContext): Promise<IsoDate> {
+  const { timezone } = await loadSettings(ctx)
+  return findDateInTimeZone(new Date(ctx.now), timezone)
+}
+
+// The bucket is read before its entries. Every entry write also updates the bucket, so a balance that
+// misses an entry can't be committed against this bucket.
+async function loadBucketRecords(ctx: RequestContext, goal: Goal): Promise<BucketRecords> {
+  if (goal.bucket_id === undefined) return { bucket: null, entries: [] }
+  const bucket = await requireBucket(ctx, goal.bucket_id)
+  return { bucket, entries: await ctx.deps.repo.listBucketEntries(ctx.userId, bucket.bucket_id) }
+}
+
+// A goal that was active when read, but whose bucket has moved on, closed in between. Closing is final, so
+// reading the goal again gives the version that matches. The bucket must be read after its entries, so that
+// a bucket that still backs the goal means the entries are the goal's too.
+async function refreshClosedGoal(ctx: RequestContext, goal: Goal, bucket: Bucket | null): Promise<Goal> {
+  const hasBucketMovedOn = goal.status === 'active' && bucket !== null && bucket.active_goal_id !== goal.goal_id
+  return hasBucketMovedOn ? requireGoal(ctx, goal.goal_id) : goal
+}
+
+// For showing a goal, not for writing to it: a write needs the bucket read first (see loadBucketRecords).
+async function loadGoalForView(ctx: RequestContext, goal: Goal): Promise<BucketRecords & { goal: Goal }> {
+  if (goal.bucket_id === undefined) return { goal, bucket: null, entries: [] }
+  // A closed goal shows the balance it closed on, so it needs no entries.
+  const entries = isGoalClosed(goal) ? [] : await ctx.deps.repo.listBucketEntries(ctx.userId, goal.bucket_id)
+  const bucket = await requireBucket(ctx, goal.bucket_id)
+  return { goal: await refreshClosedGoal(ctx, goal, bucket), bucket, entries }
+}
+
+async function requireOpenGoal(ctx: RequestContext): Promise<Goal> {
+  const goal = await requireGoal(ctx, readParam(ctx, 'goal_id'))
+  if (isGoalClosed(goal)) throw createConflictError('goal_closed', 'This goal is closed, so it is read-only.')
+  return goal
+}
+
+async function requireFreeBucket(ctx: RequestContext, bucketId: string, goalId?: string): Promise<Bucket> {
+  const bucket = await requireBucket(ctx, bucketId)
+  // This goal was planned when read, so another request connected it since, such as a double tap.
+  if (goalId !== undefined && bucket.active_goal_id === goalId) throw new WriteConflictError()
+  if (bucket.active_goal_id !== undefined) {
+    throw createConflictError('bucket_not_available', 'This bucket already backs a goal.')
+  }
+  return bucket
+}
+
+// The bucket of an active goal, with the balance to close it on.
+async function loadHeldBucket(ctx: RequestContext, goal: Goal) {
+  const { bucket, entries } = await loadBucketRecords(ctx, goal)
+  // Goal and bucket are written together, so a mismatch means the goal closed after it was read.
+  if (bucket?.active_goal_id !== goal.goal_id) throw new WriteConflictError()
+  return { bucket, entries, balance: calculateBalance(bucket, entries) }
+}
+
+async function connectToBucket(
+  ctx: RequestContext,
+  goal: Goal,
+  bucket: Bucket,
+  today: IsoDate,
+  updateTime: IsoTimestamp,
+) {
+  const entries = await ctx.deps.repo.listBucketEntries(ctx.userId, bucket.bucket_id)
+  const connected = connectPlannedGoal(goal, bucket, calculateBalance(bucket, entries), today, updateTime)
+  return { ...connected, entries }
+}
+
+async function commitGoalAndBucket(ctx: RequestContext, previous: GoalWithBucket, next: GoalWithBucket): Promise<void> {
+  await ctx.deps.repo.commit([replaceGoal(previous.goal, next.goal), replaceBucket(previous.bucket, next.bucket)])
+}
+
+// No price until Price Watch is connected, so a goal can't complete with price_covered yet.
+function findCompletionPrice(): BestResponse | null {
+  return null
+}
+
+export const listGoals: RouteHandler = async (ctx) => {
+  const { repo } = ctx.deps
+  // Goals first: a bucket always exists before a goal points to it, so every bucket named here is in the later
+  // read. Buckets last: see refreshClosedGoal.
+  const goals = await repo.listGoals(ctx.userId)
+  const [entries, today] = await Promise.all([repo.listAllEntries(ctx.userId), loadToday(ctx)])
+  const buckets = await repo.listBuckets(ctx.userId)
+  const bucketsById = new Map(buckets.map((bucket) => [bucket.bucket_id, bucket]))
+  const entriesByBucket = Map.groupBy(entries, (entry) => entry.bucket_id)
+  const views = sortOldestFirst(goals).map(async (goal) => {
+    const bucket = (goal.bucket_id === undefined ? undefined : bucketsById.get(goal.bucket_id)) ?? null
+    const bucketEntries = bucket === null ? [] : (entriesByBucket.get(bucket.bucket_id) ?? [])
+    return buildGoalView(await refreshClosedGoal(ctx, goal, bucket), bucket, bucketEntries, today)
+  })
+  return { status: 200, body: await Promise.all(views) }
+}
+
+export const getGoal: RouteHandler = async (ctx) => {
+  const { goal, bucket, entries } = await loadGoalForView(ctx, await requireGoal(ctx, readParam(ctx, 'goal_id')))
+  // A closed goal's bucket has moved on, so its entries belong to what came after.
+  const recentEntries = isGoalClosed(goal) ? [] : sortEntriesNewestFirst(entries).slice(0, RECENT_ENTRY_COUNT)
+  const detail: GoalDetail = {
+    ...buildGoalView(goal, bucket, entries, await loadToday(ctx)),
+    entries: recentEntries,
+  }
+  return { status: 200, body: detail }
+}
+
+export const createGoal: RouteHandler = async (ctx) => {
+  const { bucket_id: bucketId, ...fields } = parseCreateGoal(ctx.body)
+  const today = await loadToday(ctx)
+  const plannedGoal: Goal = {
+    ...fields,
+    goal_id: ctx.deps.newId(),
+    user_id: ctx.userId,
+    status: 'planned',
+    created_at: ctx.now,
+    updated_at: ctx.now,
+  }
+  if (bucketId === undefined) {
+    await ctx.deps.repo.commit([insertGoal(plannedGoal)])
+    return { status: 201, body: buildGoalView(plannedGoal, null, [], today) }
+  }
+  const freeBucket = await requireFreeBucket(ctx, bucketId)
+  const updateTime = findUpdateTime(ctx.now, freeBucket)
+  const { goal, bucket, entries } = await connectToBucket(ctx, plannedGoal, freeBucket, today, updateTime)
+  await ctx.deps.repo.commit([insertGoal(goal), replaceBucket(freeBucket, bucket)])
+  return { status: 201, body: buildGoalView(goal, bucket, entries, today) }
+}
+
+export const updateGoal: RouteHandler = async (ctx) => {
+  const changes = parseUpdateGoal(ctx.body)
+  const goal = await requireOpenGoal(ctx)
+  const updatedGoal = applyChanges(goal, { ...changes, updated_at: findUpdateTime(ctx.now, goal) })
+  await ctx.deps.repo.commit([replaceGoal(goal, updatedGoal)])
+  const view = await loadGoalForView(ctx, updatedGoal)
+  return { status: 200, body: buildGoalView(view.goal, view.bucket, view.entries, await loadToday(ctx)) }
+}
+
+export const connectGoal: RouteHandler = async (ctx) => {
+  const { bucket_id: bucketId } = parseConnectGoal(ctx.body)
+  const plannedGoal = await requireOpenGoal(ctx)
+  if (plannedGoal.status !== 'planned') {
+    throw createConflictError('goal_not_planned', 'This goal already has a bucket.')
+  }
+  const freeBucket = await requireFreeBucket(ctx, bucketId, plannedGoal.goal_id)
+  const today = await loadToday(ctx)
+  const updateTime = findUpdateTime(ctx.now, plannedGoal, freeBucket)
+  const { goal, bucket, entries } = await connectToBucket(ctx, plannedGoal, freeBucket, today, updateTime)
+  await commitGoalAndBucket(ctx, { goal: plannedGoal, bucket: freeBucket }, { goal, bucket })
+  return { status: 200, body: buildGoalView(goal, bucket, entries, today) }
+}
+
+export const completeGoal: RouteHandler = async (ctx) => {
+  const goal = await requireOpenGoal(ctx)
+  if (goal.status !== 'active') {
+    throw createConflictError('goal_not_active', 'Connect a bucket before completing this goal.')
+  }
+  const held = await loadHeldBucket(ctx, goal)
+  const today = await loadToday(ctx)
+  const updateTime = findUpdateTime(ctx.now, goal, held.bucket)
+  const closed = completeActiveGoal(goal, held.bucket, held.balance, today, findCompletionPrice(), updateTime)
+  await commitGoalAndBucket(ctx, { goal, bucket: held.bucket }, closed)
+  return { status: 200, body: buildGoalView(closed.goal, closed.bucket, held.entries, today) }
+}
+
+export const cancelGoal: RouteHandler = async (ctx) => {
+  const goal = await requireOpenGoal(ctx)
+  const today = await loadToday(ctx)
+  if (goal.status === 'planned') {
+    const cancelledGoal = cancelPlannedGoal(goal, findUpdateTime(ctx.now, goal))
+    await ctx.deps.repo.commit([replaceGoal(goal, cancelledGoal)])
+    return { status: 200, body: buildGoalView(cancelledGoal, null, [], today) }
+  }
+  const held = await loadHeldBucket(ctx, goal)
+  const closed = cancelActiveGoal(goal, held.bucket, held.balance, findUpdateTime(ctx.now, goal, held.bucket))
+  await commitGoalAndBucket(ctx, { goal, bucket: held.bucket }, closed)
+  return { status: 200, body: buildGoalView(closed.goal, closed.bucket, held.entries, today) }
+}

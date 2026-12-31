@@ -49,6 +49,18 @@ export function replaceBucket(previous: Bucket, next: Bucket): WriteOperation {
   return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
+export function insertGoal(goal: Goal): WriteOperation {
+  const key = buildGoalKey(goal.user_id, goal.goal_id)
+  return { type: 'put', key, item: { ...goal }, condition: { type: 'not_exists' } }
+}
+
+export function replaceGoal(previous: Goal, next: Goal): WriteOperation {
+  assertUpdatedLater(previous, next)
+  const key = buildGoalKey(previous.user_id, previous.goal_id)
+  assertSameKey(key, buildGoalKey(next.user_id, next.goal_id))
+  return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
+}
+
 export function insertEntry(entry: Entry): WriteOperation {
   const key = buildEntryKey(entry.user_id, entry.bucket_id, entry.entry_id)
   return { type: 'put', key, item: { ...entry }, condition: { type: 'not_exists' } }
