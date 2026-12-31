@@ -1,22 +1,23 @@
-import type { GoalDetail } from '@goal-tracker/shared/api'
+import type { GoalDetail, GoalView } from '@goal-tracker/shared/api'
 import { calculateBalance } from '@goal-tracker/shared/balance'
 import {
   cancelActiveGoal,
   cancelPlannedGoal,
   completeGoal as completeActiveGoal,
   connectGoal as connectPlannedGoal,
+  isAmountReached,
   isGoalClosed,
 } from '@goal-tracker/shared/lifecycle'
 import type { GoalWithBucket } from '@goal-tracker/shared/lifecycle'
-import type { BestResponse } from '@goal-tracker/shared/price-watch'
 import type { Bucket, Entry, Goal, IsoDate, IsoTimestamp } from '@goal-tracker/shared/types'
 import { readParam, requireBucket, requireGoal } from '../context.ts'
 import type { RequestContext, RouteHandler } from '../context.ts'
 import { createConflictError } from '../errors.ts'
 import { buildGoalView } from '../goal-view.ts'
 import { applyChanges } from '../patch.ts'
+import { checkPrice, loadPriceViews } from '../prices.ts'
 import { insertGoal, replaceBucket, replaceGoal } from '../repository.ts'
-import { parseConnectGoal, parseCreateGoal, parseUpdateGoal } from '../requests/goals.ts'
+import { parseCompleteGoal, parseConnectGoal, parseCreateGoal, parseUpdateGoal } from '../requests/goals.ts'
 import { sortEntriesNewestFirst, sortOldestFirst } from '../sorting.ts'
 import { WriteConflictError } from '../store.ts'
 import { findDateInTimeZone } from '../time.ts'
@@ -100,9 +101,24 @@ async function commitGoalAndBucket(ctx: RequestContext, previous: GoalWithBucket
   await ctx.deps.repo.commit([replaceGoal(previous.goal, next.goal), replaceBucket(previous.bucket, next.bucket)])
 }
 
-// No price until Price Watch is connected, so a goal can't complete with price_covered yet.
-function findCompletionPrice(): BestResponse | null {
-  return null
+// Closed goals get no price: the badge means nothing on them.
+async function addPrices(ctx: RequestContext, views: readonly GoalView[]): Promise<GoalView[]> {
+  const openViews = views.filter((view) => !isGoalClosed(view.goal))
+  const pricedGoals = openViews.map(({ goal, stats }) => ({
+    goal_id: goal.goal_id,
+    price_watch_id: goal.linked_item?.price_watch_id,
+    balance: stats?.balance ?? null,
+  }))
+  const prices = await loadPriceViews(ctx, pricedGoals)
+  return views.map((view) => {
+    const price = prices.get(view.goal.goal_id)
+    return price === undefined ? view : { ...view, price }
+  })
+}
+
+async function addPrice(ctx: RequestContext, view: GoalView): Promise<GoalView> {
+  const [pricedView = view] = await addPrices(ctx, [view])
+  return pricedView
 }
 
 export const listGoals: RouteHandler = async (ctx) => {
@@ -119,7 +135,7 @@ export const listGoals: RouteHandler = async (ctx) => {
     const bucketEntries = bucket === null ? [] : (entriesByBucket.get(bucket.bucket_id) ?? [])
     return buildGoalView(await refreshClosedGoal(ctx, goal, bucket), bucket, bucketEntries, today)
   })
-  return { status: 200, body: await Promise.all(views) }
+  return { status: 200, body: await addPrices(ctx, await Promise.all(views)) }
 }
 
 export const getGoal: RouteHandler = async (ctx) => {
@@ -127,7 +143,7 @@ export const getGoal: RouteHandler = async (ctx) => {
   // A closed goal's bucket has moved on, so its entries belong to what came after.
   const recentEntries = isGoalClosed(goal) ? [] : sortEntriesNewestFirst(entries).slice(0, RECENT_ENTRY_COUNT)
   const detail: GoalDetail = {
-    ...buildGoalView(goal, bucket, entries, await loadToday(ctx)),
+    ...(await addPrice(ctx, buildGoalView(goal, bucket, entries, await loadToday(ctx)))),
     entries: recentEntries,
   }
   return { status: 200, body: detail }
@@ -146,13 +162,13 @@ export const createGoal: RouteHandler = async (ctx) => {
   }
   if (bucketId === undefined) {
     await ctx.deps.repo.commit([insertGoal(plannedGoal)])
-    return { status: 201, body: buildGoalView(plannedGoal, null, [], today) }
+    return { status: 201, body: await addPrice(ctx, buildGoalView(plannedGoal, null, [], today)) }
   }
   const freeBucket = await requireFreeBucket(ctx, bucketId)
   const updateTime = findUpdateTime(ctx.now, freeBucket)
   const { goal, bucket, entries } = await connectToBucket(ctx, plannedGoal, freeBucket, today, updateTime)
   await ctx.deps.repo.commit([insertGoal(goal), replaceBucket(freeBucket, bucket)])
-  return { status: 201, body: buildGoalView(goal, bucket, entries, today) }
+  return { status: 201, body: await addPrice(ctx, buildGoalView(goal, bucket, entries, today)) }
 }
 
 export const updateGoal: RouteHandler = async (ctx) => {
@@ -161,7 +177,8 @@ export const updateGoal: RouteHandler = async (ctx) => {
   const updatedGoal = applyChanges(goal, { ...changes, updated_at: findUpdateTime(ctx.now, goal) })
   await ctx.deps.repo.commit([replaceGoal(goal, updatedGoal)])
   const view = await loadGoalForView(ctx, updatedGoal)
-  return { status: 200, body: buildGoalView(view.goal, view.bucket, view.entries, await loadToday(ctx)) }
+  const updatedView = buildGoalView(view.goal, view.bucket, view.entries, await loadToday(ctx))
+  return { status: 200, body: await addPrice(ctx, updatedView) }
 }
 
 export const connectGoal: RouteHandler = async (ctx) => {
@@ -175,18 +192,30 @@ export const connectGoal: RouteHandler = async (ctx) => {
   const updateTime = findUpdateTime(ctx.now, plannedGoal, freeBucket)
   const { goal, bucket, entries } = await connectToBucket(ctx, plannedGoal, freeBucket, today, updateTime)
   await commitGoalAndBucket(ctx, { goal: plannedGoal, bucket: freeBucket }, { goal, bucket })
-  return { status: 200, body: buildGoalView(goal, bucket, entries, today) }
+  return { status: 200, body: await addPrice(ctx, buildGoalView(goal, bucket, entries, today)) }
 }
 
 export const completeGoal: RouteHandler = async (ctx) => {
+  const { allow_unknown_price: isUnknownPriceAllowed = false } = parseCompleteGoal(ctx.body)
   const goal = await requireOpenGoal(ctx)
   if (goal.status !== 'active') {
     throw createConflictError('goal_not_active', 'Connect a bucket before completing this goal.')
   }
+  // Before the balance: Price Watch can take seconds, and an entry added meanwhile would fail the write.
+  const watchId = goal.linked_item?.price_watch_id
+  const price = watchId === undefined ? null : await checkPrice(ctx, watchId)
   const held = await loadHeldBucket(ctx, goal)
+  // The reason is permanent, so it's never a guess. Once the target is reached, no price can change it.
+  if (price === 'unknown' && !isUnknownPriceAllowed && !isAmountReached(goal, held.balance)) {
+    throw createConflictError(
+      'price_unknown',
+      "The price can't be confirmed. Try again, or complete without it. If its watch is no longer tracked, trying again won't help.",
+    )
+  }
   const today = await loadToday(ctx)
   const updateTime = findUpdateTime(ctx.now, goal, held.bucket)
-  const closed = completeActiveGoal(goal, held.bucket, held.balance, today, findCompletionPrice(), updateTime)
+  const knownPrice = price === 'unknown' ? null : price
+  const closed = completeActiveGoal(goal, held.bucket, held.balance, today, knownPrice, updateTime)
   await commitGoalAndBucket(ctx, { goal, bucket: held.bucket }, closed)
   return { status: 200, body: buildGoalView(closed.goal, closed.bucket, held.entries, today) }
 }

@@ -23,3 +23,15 @@ export function createNotFoundError(message: string): HttpError {
 export function createConflictError(code: ErrorCode, message: string): HttpError {
   return new HttpError(409, code, message)
 }
+
+export function createForbiddenError(): HttpError {
+  return new HttpError(403, 'forbidden', 'Only an admin can do this.')
+}
+
+export function createUnavailableError(): HttpError {
+  return new HttpError(502, 'price_watch_unavailable', "Price Watch couldn't be reached.")
+}
+
+export function createTryAgainError(): HttpError {
+  return new HttpError(503, 'try_again', "This couldn't be finished, so nothing was recorded. Try again.")
+}

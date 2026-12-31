@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   canAffordNow,
+  isCheckConclusive,
   isPriceFresh,
   parseBestResponse,
   parseListingsResponse,
@@ -73,7 +74,7 @@ test('parseBestResponse returns null for anything that is not a best response', 
 test('parseBestResponse returns null when a top-level field is missing or wrong', () => {
   const sample = sampleJson as Record<string, unknown>
   const badFields: Record<string, unknown[]> = {
-    watch_id: [undefined, '', 1],
+    watch_id: [undefined, '', 1, '..', 'mac.mini', 'a/b', 'a'.repeat(101)],
     name: [undefined, 1],
     target_price: [undefined, 0, -1, 1.5, '149900', MAX + 1],
     checked_at: [undefined, '2026-11-14', '2026-11-14T14:00:00', '2026-11-14T14:00:00+02:00', 'not a date'],
@@ -221,6 +222,17 @@ test('parseWatchSummaries returns null when the list or any watch is bad', () =>
   for (const value of badValues) {
     assert.equal(parseWatchSummaries(value), null, JSON.stringify(value))
   }
+})
+
+test('isCheckConclusive is false only when a failed or missing check found nothing', () => {
+  const sample = loadSample()
+  const conclusive = [sample, { ...sample, check_ok: false }, { ...sample, best: null }]
+  const inconclusive = [
+    { ...sample, best: null, check_ok: false },
+    { ...sample, best: null, checked_at: null },
+  ]
+  for (const response of conclusive) assert.equal(isCheckConclusive(response), true)
+  for (const response of inconclusive) assert.equal(isCheckConclusive(response), false)
 })
 
 test('isPriceFresh is true up to exactly 48 hours after the check', () => {

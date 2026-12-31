@@ -52,10 +52,15 @@ export interface ListingsResponse {
   listings: Listing[] // cheapest first
 }
 
+// The last answer about a watch. Labelled with the address it came from, so a price from one Price Watch is never
+// shown under another. Never deleted: it's what the app shows when there's no live answer.
 export interface PriceCacheItem {
   watch_id: string
-  response: BestResponse
-  fetched_at: IsoTimestamp
+  base_url: string
+  response: BestResponse | null // null while Price Watch has only ever said it doesn't have the watch
+  fetched_at: IsoTimestamp // when `response` was received
+  is_tracked: boolean // false once Price Watch says it no longer has the watch
+  updated_at: IsoTimestamp // when Price Watch last gave an answer, that one included
 }
 
 type JsonRecord = Record<string, unknown>
@@ -64,8 +69,11 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value !== ''
+// Part of the contract. It keeps an ID safe to put in a URL path.
+const WATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/
+
+export function isWatchId(value: unknown): boolean {
+  return typeof value === 'string' && WATCH_ID_PATTERN.test(value)
 }
 
 function isPositiveCents(value: unknown): value is Cents {
@@ -124,7 +132,8 @@ function parseListing(value: unknown): Listing | null {
 function parseWatchSummary(value: unknown): WatchSummary | null {
   if (!isRecord(value)) return null
   const { watch_id, name, target_price } = value
-  if (!isNonEmptyString(watch_id) || typeof name !== 'string' || !isPositiveCents(target_price)) return null
+  if (typeof watch_id !== 'string' || !isWatchId(watch_id)) return null
+  if (typeof name !== 'string' || !isPositiveCents(target_price)) return null
   return { watch_id, name, target_price }
 }
 
@@ -155,7 +164,9 @@ export function parseBestResponse(value: unknown): BestResponse | null {
 }
 
 export function parseListingsResponse(value: unknown): ListingsResponse | null {
-  if (!isRecord(value) || !isNonEmptyString(value['watch_id']) || !Array.isArray(value['listings'])) return null
+  if (!isRecord(value) || !Array.isArray(value['listings'])) return null
+  const watchId = value['watch_id']
+  if (typeof watchId !== 'string' || !isWatchId(watchId)) return null
   const checked = parseCheckedAt(value['checked_at'])
   if (checked === null) return null
   const listings: Listing[] = []
@@ -164,13 +175,19 @@ export function parseListingsResponse(value: unknown): ListingsResponse | null {
     if (listing === null) return null
     listings.push(listing)
   }
-  return { watch_id: value['watch_id'], checked_at: checked.checkedAt, listings }
+  return { watch_id: watchId, checked_at: checked.checkedAt, listings }
 }
 
 function parseTimestampOrThrow(timestamp: IsoTimestamp, label: string): number {
   const milliseconds = parseTimestampToMilliseconds(timestamp)
   if (milliseconds === null) throw new RangeError(`Invalid ${label}: ${JSON.stringify(timestamp)}`)
   return milliseconds
+}
+
+// Whether the last check says anything about the price. An empty answer from a check that failed or never ran
+// doesn't mean nothing was found, so it must not replace a known price or count as one.
+export function isCheckConclusive(response: BestResponse): boolean {
+  return response.best !== null || (response.check_ok && response.checked_at !== null)
 }
 
 // Fresh means Price Watch's run happened within the last 48 hours. A check from the future

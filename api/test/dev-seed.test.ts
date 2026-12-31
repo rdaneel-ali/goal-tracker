@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { BucketDetail, BucketView, GoalView } from '@goal-tracker/shared/api'
+import { answerAsPriceWatch, readSampleBest } from '../src/dev-price-watch.ts'
 import { seedDevData } from '../src/dev-seed.ts'
 import { createTestApp } from './helpers.ts'
+import { createFakePriceWatch } from './price-watch-fake.ts'
 
 // Different times of year and of day, including a daylight saving change and a UTC date ahead of the local one.
 for (const startTime of ['2026-11-11T20:00:00.000Z', '2027-03-15T07:30:00.000Z', '2028-02-29T02:00:00.000Z']) {
   test(`the seed builds one goal of each kind from ${startTime}`, async () => {
-    const app = createTestApp()
+    const priceWatch = createFakePriceWatch()
+    priceWatch.answer = (url) => answerAsPriceWatch(url, { ...readSampleBest(), checked_at: startTime })
+    const app = createTestApp(undefined, priceWatch)
     const callApi = async (method: string, path: string, body?: unknown) => {
-      const result = await app.call(method, path, body)
+      const result = await app.callAdmin(method, path, body)
       assert.ok(result.status < 300, `${method} ${path}: ${JSON.stringify(result.body)}`)
       return result.body
     }
@@ -28,6 +32,7 @@ for (const startTime of ['2026-11-11T20:00:00.000Z', '2027-03-15T07:30:00.000Z',
     assert.equal(views.length, 4)
     assert.equal(findView('Camera lens').goal.status, 'planned')
     assert.equal(findView('Mac mini').stats?.is_on_track, true)
+    assert.equal(findView('Mac mini').price?.can_afford_now, true)
     assert.equal(findView('Emergency fund').stats?.is_on_track, false)
     assert.notEqual(findView('Emergency fund').stats?.projected_finish_date, null)
 

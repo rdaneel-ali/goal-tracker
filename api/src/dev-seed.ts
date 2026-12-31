@@ -28,6 +28,13 @@ export async function seedDevData(call: ApiCall, setClock: (moment: Date) => voi
 
   travelToDaysAgo(90)
   await call('PUT', '/api/settings', { timezone: DEFAULT_TIME_ZONE })
+  await call('POST', '/api/connectors', {
+    type: 'price_watch',
+    name: 'Price Watch',
+    base_url: 'https://price-watch.example.com',
+    key_parameter: '/goal-tracker/connectors/price-watch',
+    enabled: true,
+  })
 
   // Completed, with a leftover that stays in the bucket.
   const headphoneBucketId = await createBucket('Fun money')
@@ -41,15 +48,17 @@ export async function seedDevData(call: ApiCall, setClock: (moment: Date) => voi
   await call('POST', `/api/goals/${headphoneGoalId}/complete`)
   await addEntry(headphoneBucketId, 'withdrawal', 25_800, 19, 'Bought headphones')
 
-  // Roughly on track.
-  travelToDaysAgo(60)
+  // On track, and a head start means it already covers the best price.
+  travelToDaysAgo(61)
   const computerBucketId = await createBucket('Computer fund')
+  await addEntry(computerBucketId, 'deposit', 80_000, 61, 'Head start')
+  travelToDaysAgo(60)
   await createGoal({
     bucket_id: computerBucketId,
     name: 'Mac mini',
     target_amount: 199_900,
     target_date: findDateFromToday(150),
-    linked_item: { label: 'Mac mini', url: 'https://www.apple.com/mac-mini/' },
+    linked_item: { label: 'Mac mini', url: 'https://www.apple.com/mac-mini/', price_watch_id: 'w_01' },
   })
   for (const daysAgo of [56, 42, 28, 14, 0]) {
     await addEntry(computerBucketId, 'deposit', 13_000, daysAgo, 'Biweekly saving')
