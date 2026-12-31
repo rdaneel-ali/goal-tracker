@@ -192,6 +192,13 @@ test('completing asks first when the price is old, no longer tracked, or cannot 
       const answer = { ...SAMPLE_BEST, best: null, check_ok: false, checked_at: '2026-11-17T14:00:00Z' }
       app.priceWatch.answer = () => buildJsonResponse(answer)
     },
+    // The saved price is from the last 48 hours and still shows, but nothing confirmed it just now.
+    'outage right after a good price': (app) => {
+      app.priceWatch.answer = () => buildJsonResponse({}, 500)
+    },
+    'failed check right after a good price': (app) => {
+      app.priceWatch.answer = () => buildJsonResponse({ ...SAMPLE_BEST, best: null, check_ok: false })
+    },
     'watch gone a moment ago': (app) => {
       app.priceWatch.answer = () => buildJsonResponse({}, 404)
     },

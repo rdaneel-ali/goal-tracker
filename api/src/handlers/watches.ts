@@ -3,7 +3,7 @@ import { readParam } from '../context.ts'
 import type { RouteHandler } from '../context.ts'
 import { createNotFoundError, createUnavailableError } from '../errors.ts'
 import { createPriceWatchClient, PriceWatchError } from '../price-watch-client.ts'
-import { loadEnabledConnector, recordMissingWatch } from '../prices.ts'
+import { loadEnabledConnector, markSavedPriceMissing } from '../prices.ts'
 
 export const listWatches: RouteHandler = async (ctx) => {
   const connector = await loadEnabledConnector(ctx)
@@ -27,7 +27,7 @@ export const listListings: RouteHandler = async (ctx) => {
   } catch (e) {
     if (!(e instanceof PriceWatchError)) throw e
     if (e.status !== 404) throw createUnavailableError()
-    await recordMissingWatch(ctx, connector, watchId)
+    await markSavedPriceMissing(ctx, connector, watchId)
     throw createNotFoundError('Watch not found.')
   }
 }

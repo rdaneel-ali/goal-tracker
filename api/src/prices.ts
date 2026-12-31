@@ -35,7 +35,8 @@ export interface PricedGoal {
 interface WatchPrice {
   price: PriceCacheItem | null
   isTracked: boolean // false once Price Watch says it no longer has the watch
-  isReliable: boolean // false keeps the badge off and makes completing a goal ask first
+  isReliable: boolean // false keeps the badge off
+  isConfirmed: boolean // Price Watch gave a real answer just now, which completing a goal needs
 }
 
 export async function loadEnabledConnector(ctx: RequestContext): Promise<Connector | null> {
@@ -118,11 +119,13 @@ async function recordAnswer(
   watchId: string,
   cachedBefore: PriceCacheItem | null,
   applyAnswer: (cached: PriceCacheItem | null) => PriceCacheItem,
+  canInsert = true,
 ): Promise<PriceCacheItem> {
   const { repo } = ctx.deps
   let latest = applyAnswer(cachedBefore)
   async function saveAnswer(attemptsLeft: number): Promise<void> {
     const stored = await repo.getPrice(ctx.userId, connector.base_url, watchId)
+    if (stored === null && !canInsert) return
     const cached = stored && parseCachedPrice(stored, watchId)
     if (stored !== null && cached === null) {
       // Stored in a form this version can't read. It stays until there's a real answer to replace it.
@@ -153,15 +156,28 @@ async function recordAnswer(
 }
 
 // For a 404 from Price Watch. The last price stays, marked, and never counts for the badge.
-export function recordMissingWatch(
+function recordMissingWatch(
   ctx: RequestContext,
   connector: Connector,
   watchId: string,
-  cachedBefore: PriceCacheItem | null = null,
+  cachedBefore: PriceCacheItem | null,
+  canInsert = true,
 ): Promise<PriceCacheItem> {
   const answer = { is_tracked: false, updated_at: ctx.now }
   const withoutPrice = { watch_id: watchId, base_url: connector.base_url, response: null, fetched_at: ctx.now }
-  return recordAnswer(ctx, connector, watchId, cachedBefore, (cached) => ({ ...(cached ?? withoutPrice), ...answer }))
+  return recordAnswer(
+    ctx,
+    connector,
+    watchId,
+    cachedBefore,
+    (cached) => ({ ...(cached ?? withoutPrice), ...answer }),
+    canInsert,
+  )
+}
+
+// For a 404 outside the price path: any watch ID can be asked for there, so one with nothing saved leaves no record.
+export async function markSavedPriceMissing(ctx: RequestContext, connector: Connector, watchId: string): Promise<void> {
+  await recordMissingWatch(ctx, connector, watchId, null, false)
 }
 
 // Whether Price Watch answered recently, a 404 or a failed check included.
@@ -172,9 +188,13 @@ function isReusable(cached: PriceCacheItem, connector: Connector, now: IsoTimest
   return ageMilliseconds >= 0 && ageMilliseconds < PRICE_REUSE_MILLISECONDS
 }
 
-function buildWatchPrice(price: PriceCacheItem | null, isTrackedWithoutPrice: boolean): WatchPrice {
+function buildWatchPrice(
+  price: PriceCacheItem | null,
+  isTrackedWithoutPrice: boolean,
+  isConfirmed = false,
+): WatchPrice {
   const isTracked = price?.is_tracked ?? isTrackedWithoutPrice
-  return { price, isTracked, isReliable: isTracked }
+  return { price, isTracked, isReliable: isTracked, isConfirmed: isTracked && isConfirmed }
 }
 
 // Price Watch's own answer, unless a recent cached one may be reused. Whenever that gives no price to go by, the
@@ -199,7 +219,7 @@ async function loadPrice(
         ? price
         : { ...saved, response: applyWatchDetails(saved.response, response), ...answer },
     )
-    return buildWatchPrice(latest, true)
+    return buildWatchPrice(latest, true, isCheckConclusive(response))
   } catch (e) {
     // Already logged by the client.
     if (!(e instanceof PriceWatchError)) throw e
@@ -240,7 +260,7 @@ async function loadPrices(
     logFailure('Connector read', e)
     const savedPrices = [...watchIds].map(async (watchId) => {
       const price = await readNewestCachedPrice(ctx, watchId)
-      return [watchId, { price, isTracked: price?.is_tracked ?? true, isReliable: false }] as const
+      return [watchId, { price, isTracked: price?.is_tracked ?? true, isReliable: false, isConfirmed: false }] as const
     })
     return new Map(await Promise.all(savedPrices))
   }
@@ -273,14 +293,14 @@ export async function loadPriceViews(
   )
 }
 
-// For completing a goal, which is permanent, so it always asks Price Watch instead of reusing a recent price.
-// 'unknown' means there's no price to rely on: none at all, only one checked more than 48 hours ago, only a failed
-// check, a watch that is no longer tracked, or a connector that can't be read.
-// Null means there's nothing to check, because no connector is enabled.
+// For completing a goal, which is permanent, so only a price Price Watch gave just now counts, never an older saved
+// one. If an overlapping request got an even newer answer, that one is used.
+// 'unknown' means it gave none: no answer, a failed check, a check more than 48 hours old, a watch it no longer has,
+// or a connector that can't be read. Null means there's nothing to check, because no connector is enabled.
 export async function checkPrice(ctx: RequestContext, watchId: string): Promise<BestResponse | 'unknown' | null> {
   const watchPrice = (await loadPrices(ctx, new Set([watchId]), false)).get(watchId)
   if (watchPrice === undefined) return null
   const response = watchPrice.price?.response ?? null
-  if (response === null || !watchPrice.isReliable || !isCheckConclusive(response)) return 'unknown'
+  if (response === null || !watchPrice.isConfirmed) return 'unknown'
   return isPriceFresh(response.checked_at, ctx.now) ? response : 'unknown'
 }

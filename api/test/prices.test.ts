@@ -785,6 +785,8 @@ test('listings: passed through, 404 from Price Watch, 502 otherwise, and the ID 
   assert.equal((await app.call('GET', '/api/watches/w_02/listings')).status, 404)
   const other = await app.call('GET', `/api/watches/${'a'.repeat(100)}/listings`)
   assert.equal(other.status, 404)
+  // A watch with no saved price leaves nothing behind.
+  assert.deepEqual(await app.store.query('USER#user-a', 'PRICE#'), [])
   for (const watchId of ['a'.repeat(101), 'a.b', 'a%2Fb']) {
     assert.equal((await app.call('GET', `/api/watches/${watchId}/listings`)).status, 400, watchId)
   }

@@ -6,8 +6,8 @@ import type { Connector } from '@goal-tracker/shared/types'
 import type { RequestContext } from './context.ts'
 import { DeadlineError, runWithDeadline } from './deadline.ts'
 
-// Each step gets this long, and both together end by the limit on the whole request. That leaves half of the
-// Lambda's 10 seconds to use a cached price, and to answer or save.
+// Each step gets this long, and both together end by the limit on the whole request. That leaves most of the
+// Lambda's 25 seconds to use a cached price, and to answer or save.
 const KEY_TIMEOUT_MILLISECONDS = 3000
 const FETCH_TIMEOUT_MILLISECONDS = 3000
 const REQUEST_LIMIT_MILLISECONDS = 5000

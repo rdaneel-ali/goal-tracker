@@ -1,5 +1,5 @@
 // For every AWS client. The SDK waits forever by default, so a call that hangs would use up the Lambda's
-// 10 seconds. These calls normally take milliseconds; two retries cover a lost connection or
+// 25 seconds. These calls normally take milliseconds; two retries cover a lost connection or
 // a busy moment.
 export const AWS_CLIENT_CONFIG = {
   maxAttempts: 3,
