@@ -18,7 +18,17 @@ function isRawObject(value: unknown): value is RawObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-// Parses a request body and refuses any field the endpoint doesn't know, so a typo never passes silently.
+// Refuses any field the caller doesn't know, so a typo never passes silently. `path` names a nested object.
+export function parseKnownObject(value: unknown, allowedKeys: readonly string[], path?: string): RawObject {
+  if (!isRawObject(value)) throw createInvalidInputError(`${path ?? 'Request body'} must be a JSON object`)
+  const unknownKey = Object.keys(value).find((key) => !allowedKeys.includes(key))
+  if (unknownKey !== undefined) {
+    const prefix = path === undefined ? '' : `${path}.`
+    throw createInvalidInputError(`Unknown field: ${prefix}${unknownKey}`)
+  }
+  return value
+}
+
 export function parseJsonObject(text: string | undefined, allowedKeys: readonly string[]): RawObject {
   if (text === undefined || text.trim() === '') throw createInvalidInputError('Request body is required')
   let parsed: unknown
@@ -27,10 +37,7 @@ export function parseJsonObject(text: string | undefined, allowedKeys: readonly 
   } catch {
     throw createInvalidInputError('Request body must be valid JSON')
   }
-  if (!isRawObject(parsed)) throw createInvalidInputError('Request body must be a JSON object')
-  const unknownKey = Object.keys(parsed).find((key) => !allowedKeys.includes(key))
-  if (unknownKey !== undefined) throw createInvalidInputError(`Unknown field: ${unknownKey}`)
-  return parsed
+  return parseKnownObject(parsed, allowedKeys)
 }
 
 export function parsePatchObject(text: string | undefined, allowedKeys: readonly string[]): RawObject {

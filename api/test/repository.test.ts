@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { Bucket, Entry } from '@goal-tracker/shared/types'
+import type { Bucket, Entry, Goal } from '@goal-tracker/shared/types'
 import { MemoryStore } from '../src/memory-store.ts'
-import { insertEntry, replaceBucket, replaceEntry, Repository } from '../src/repository.ts'
+import { insertEntry, replaceBucket, replaceEntry, replaceGoal, Repository } from '../src/repository.ts'
 import { LATER_TIME, OTHER_USER, START_TIME, TODAY, USER } from './helpers.ts'
 
 const ENTRY: Entry = {
@@ -47,5 +47,18 @@ test('replacing a record with one that has other IDs throws', () => {
   for (const ids of [{ user_id: OTHER_USER }, { bucket_id: 'b2' }]) {
     const next = { ...bucket, ...ids, updated_at: LATER_TIME }
     assert.throws(() => replaceBucket(bucket, next), RangeError, JSON.stringify(ids))
+  }
+  const goal: Goal = {
+    goal_id: 'g1',
+    user_id: USER,
+    name: 'Mac mini',
+    target_amount: 100,
+    status: 'planned',
+    created_at: START_TIME,
+    updated_at: START_TIME,
+  }
+  for (const ids of [{ user_id: OTHER_USER }, { goal_id: 'g2' }]) {
+    const next = { ...goal, ...ids, updated_at: LATER_TIME }
+    assert.throws(() => replaceGoal(goal, next), RangeError, JSON.stringify(ids))
   }
 })

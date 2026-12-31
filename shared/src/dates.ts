@@ -3,7 +3,7 @@ import type { IsoDate } from './types.ts'
 // `value is IsoDate` would narrow a failed check's string to never, so the guard targets this private type.
 type ValidIsoDate = IsoDate & { readonly __valid: true }
 
-const MILLISECONDS_PER_DAY = 86_400_000
+export const MILLISECONDS_PER_DAY = 86_400_000
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
 function parseDateToMilliseconds(date: IsoDate): number {
