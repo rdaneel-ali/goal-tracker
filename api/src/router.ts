@@ -7,6 +7,7 @@ import { ROUTES } from './routes.ts'
 
 export interface RouteMatch {
   handler: RouteHandler
+  pattern: string
   params: Record<string, string>
   isAdminOnly: boolean
 }
@@ -41,7 +42,7 @@ export function findRoute(method: string, path: string): RouteMatch {
     const params = matchPattern(route.pattern, path)
     if (params === null) continue
     for (const [name, value] of Object.entries(params)) (PARAMETER_PARSERS[name] ?? parseId)(value, name)
-    return { handler: route.handler, params, isAdminOnly: route.isAdminOnly === true }
+    return { handler: route.handler, pattern: route.pattern, params, isAdminOnly: route.isAdminOnly === true }
   }
   throw createNotFoundError('No such endpoint.')
 }

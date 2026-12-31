@@ -128,6 +128,45 @@ test('a goal is saved and returned without a price when the connector cannot be 
   assert.deepEqual(reloaded.body.price, buildPrice(true))
 })
 
+test('a goal is saved and returned without a price when the database hangs on price work', async (t) => {
+  const log = t.mock.method(console, 'error', () => undefined)
+  const app = await createPricedApp()
+  const { bucket_id: bucketId } = await app.addBucket()
+  await app.addEntry(bucketId, { amount: BEST_PRICE })
+  const get = app.store.get.bind(app.store)
+  const transact = app.store.transact.bind(app.store)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const hangingCall of ['connector read', 'cache write']) {
+    const { promise: reached, resolve: markReached } = Promise.withResolvers<undefined>()
+    const hang = () => {
+      markReached(undefined)
+      return new Promise<never>(() => undefined)
+    }
+    app.store.get = (key) => (hangingCall === 'connector read' && key.pk === 'CONFIG' ? hang() : get(key))
+    app.store.transact = (operations) =>
+      operations.some(({ key }) => key.sk.startsWith('PRICE#')) ? hang() : transact(operations)
+    let isSettled = false
+    const request = { name: hangingCall, target_amount: 199_900, linked_item: LINKED_ITEM }
+    const pending = app.call<GoalView>('POST', '/api/goals', request).finally(() => (isSettled = true))
+    await reached
+    t.mock.timers.tick(6999)
+    await new Promise(setImmediate)
+    assert.equal(isSettled, false, hangingCall)
+    t.mock.timers.tick(1)
+    const created = await pending
+    assert.equal(created.status, 201, hangingCall)
+    assert.equal('price' in created.body, false, hangingCall)
+  }
+  assert.deepEqual(
+    log.mock.calls.map((call) => call.arguments),
+    [['Price load failed: timeout'], ['Price load failed: timeout']],
+  )
+  app.store.get = get
+  app.store.transact = transact
+  const { body: views } = await app.call<GoalView[]>('GET', '/api/goals')
+  assert.equal(views.length, 2)
+})
+
 test('an entry added while the price loads is in the balance the goal completes on', async () => {
   const app = await createPricedApp()
   const { goal, bucket } = await addGoal(app, 1_000)

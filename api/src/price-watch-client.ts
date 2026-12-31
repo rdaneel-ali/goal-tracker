@@ -49,7 +49,7 @@ export function createSsmKeyReader(client: SSMClient): KeyReader {
 }
 
 // Gives up after the limit even if `run` ignores the signal.
-async function runWithDeadline<T>(milliseconds: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function runWithDeadline<T>(milliseconds: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<never>((_resolve, reject) => {

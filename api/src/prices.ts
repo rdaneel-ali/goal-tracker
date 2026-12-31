@@ -3,17 +3,23 @@ import { canAffordNow, isPriceFresh, isWatchId, parseBestResponse } from '@goal-
 import type { BestResponse, PriceCacheItem } from '@goal-tracker/shared/price-watch'
 import type { Cents, Connector, IsoTimestamp } from '@goal-tracker/shared/types'
 import type { RequestContext } from './context.ts'
-import { createPriceWatchClient, PriceWatchError } from './price-watch-client.ts'
+import { createPriceWatchClient, PriceWatchError, runWithDeadline } from './price-watch-client.ts'
 import type { PriceWatchClient } from './price-watch-client.ts'
 import { putPrice, removePrice } from './repository.ts'
 import { WriteConflictError } from './store.ts'
 import type { WriteOperation } from './store.ts'
+
+// For everything a price view needs: the key read and the fetch (3 seconds each), plus the database calls,
+// which have no limit of their own. Leaves the rest of the Lambda's 10 seconds for the goal itself.
+const PRICE_VIEWS_TIMEOUT_MILLISECONDS = 7000
 
 export interface PricedGoal {
   goal_id: string
   price_watch_id?: string | undefined
   balance: Cents | null // the bucket's balance now; null without a bucket, which keeps the badge off
 }
+
+type WatchedGoal = PricedGoal & { price_watch_id: string }
 
 // What Price Watch said about one watch: a price, that it has no such watch, or nothing usable.
 type WatchAnswer = { type: 'found'; price: PriceCacheItem } | { type: 'gone' | 'failed'; watchId: string }
@@ -129,9 +135,25 @@ async function loadConnectorForViews(ctx: RequestContext): Promise<Connector | n
   }
 }
 
-// A view for every goal with a watch, keyed by goal_id; empty without an enabled connector. Pass only open
-// goals: the badge means nothing on a closed one. Never fails because of the connector, Price Watch, SSM or
-// the cache.
+async function loadWatchedGoalViews(
+  ctx: RequestContext,
+  watchedGoals: readonly WatchedGoal[],
+): Promise<Map<string, PriceView>> {
+  const connector = await loadConnectorForViews(ctx)
+  if (connector === null) return new Map()
+  const watchIds = [...new Set(watchedGoals.map((goal) => goal.price_watch_id))]
+  const prices = await loadPrices(ctx, connector, watchIds)
+  return new Map(
+    watchedGoals.map((goal) => [
+      goal.goal_id,
+      buildPriceView(prices.get(goal.price_watch_id) ?? null, goal.balance, ctx.now),
+    ]),
+  )
+}
+
+// A view for every goal with a watch, keyed by goal_id; empty without an enabled connector, or when loading
+// takes too long. Pass only open goals: the badge means nothing on a closed one. Never fails because of the
+// connector, Price Watch, SSM or the cache.
 export async function loadPriceViews(
   ctx: RequestContext,
   goals: readonly PricedGoal[],
@@ -143,16 +165,14 @@ export async function loadPriceViews(
     price_watch_id === undefined ? [] : [{ goal_id, price_watch_id, balance }],
   )
   if (watchedGoals.length === 0) return new Map()
-  const connector = await loadConnectorForViews(ctx)
-  if (connector === null) return new Map()
-  const watchIds = [...new Set(watchedGoals.map((goal) => goal.price_watch_id))]
-  const prices = await loadPrices(ctx, connector, watchIds)
-  return new Map(
-    watchedGoals.map((goal) => [
-      goal.goal_id,
-      buildPriceView(prices.get(goal.price_watch_id) ?? null, goal.balance, ctx.now),
-    ]),
-  )
+  try {
+    return await runWithDeadline(PRICE_VIEWS_TIMEOUT_MILLISECONDS, () => loadWatchedGoalViews(ctx, watchedGoals))
+  } catch (e) {
+    // Only the deadline ends up here as a PriceWatchError; anything else is a bug and must surface.
+    if (!(e instanceof PriceWatchError)) throw e
+    console.error(`Price load failed: ${e.message}`)
+    return new Map()
+  }
 }
 
 // For completing a goal: the same answer the price panel shows, so canAffordNow agrees with the badge.

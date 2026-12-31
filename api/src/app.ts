@@ -23,6 +23,8 @@ export interface ApiResponse {
 }
 
 const BASE_HEADERS = { 'Cache-Control': 'no-store' }
+// Half of Lambda's 6 MB response limit: room to act on the warning, and for the escaping Lambda adds.
+const LARGE_RESPONSE_BYTES = 3 * 1024 * 1024
 
 function buildResponse(statusCode: number, body?: unknown): ApiResponse {
   if (body === undefined) return { statusCode, headers: BASE_HEADERS }
@@ -31,6 +33,13 @@ function buildResponse(statusCode: number, body?: unknown): ApiResponse {
     headers: { ...BASE_HEADERS, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   }
+}
+
+// A response over the limit fails, so this gives notice before one does. The route's pattern holds no IDs.
+function warnIfLarge(response: ApiResponse, route: string): void {
+  const byteCount = Buffer.byteLength(response.body ?? '')
+  if (byteCount < LARGE_RESPONSE_BYTES) return
+  console.warn(`Large response: ${route} sent ${byteCount} bytes; Lambda's limit is 6 MB`)
 }
 
 function buildErrorResponse(error: HttpError): ApiResponse {
@@ -63,7 +72,8 @@ function readBody(event: ApiEvent): string | undefined {
 export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiResponse> {
   return async (event) => {
     try {
-      const { handler, params, isAdminOnly } = findRoute(event.requestContext.http.method, event.rawPath)
+      const { method } = event.requestContext.http
+      const { handler, pattern, params, isAdminOnly } = findRoute(method, event.rawPath)
       const userId = readUserId(event)
       if (isAdminOnly && !isAdmin(event.requestContext.authorizer?.jwt?.claims?.['cognito:groups'])) {
         throw createForbiddenError()
@@ -75,7 +85,9 @@ export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiRespo
         params,
         body: readBody(event),
       })
-      return buildResponse(result.status, result.body)
+      const response = buildResponse(result.status, result.body)
+      warnIfLarge(response, `${method} ${pattern}`)
+      return response
     } catch (e) {
       return buildErrorResponse(convertToHttpError(e))
     }

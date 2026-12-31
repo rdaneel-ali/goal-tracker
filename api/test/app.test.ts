@@ -101,3 +101,21 @@ test('a body that is missing, not JSON, not an object, or has a stray key is 400
     assert.equal(readErrorCode(result), 'invalid_input')
   }
 })
+
+test('a response past half the Lambda size limit is still sent, and logs a warning without its IDs', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => undefined)
+  const app = createTestApp()
+  const bucket = await app.addBucket()
+  const path = `/api/buckets/${bucket.bucket_id}`
+  assert.equal((await app.call('GET', path)).status, 200)
+  assert.equal(warn.mock.callCount(), 0)
+  // Two bytes per character, so counting characters would miss it.
+  const item = { ...bucket, name: '\u00e9'.repeat(1.6 * 1024 * 1024) }
+  await app.store.transact([{ type: 'put', key: { pk: `USER#${USER}`, sk: `BUCKET#${bucket.bucket_id}` }, item }])
+  assert.equal((await app.call('GET', path)).status, 200)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.match(
+    String(warn.mock.calls[0]?.arguments[0]),
+    /^Large response: GET \/api\/buckets\/:bucket_id sent \d+ bytes/,
+  )
+})
