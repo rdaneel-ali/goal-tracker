@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { PriceCacheItem } from '@goal-tracker/shared/price-watch'
 import type { Bucket, Connector, Entry, Goal, Settings } from '@goal-tracker/shared/types'
 import type { Key, Store, WriteOperation } from './store.ts'
@@ -81,8 +82,11 @@ export function replaceEntry(previous: Entry, next: Entry): WriteOperation {
   return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
-function buildPriceKey(userId: string, watchId: string): Key {
-  return { pk: buildUserPk(userId), sk: `${PRICE_PREFIX}${watchId}` }
+// One price per watch and Price Watch address, so trying another address never overwrites the first one's prices.
+// The address is hashed because it can be longer than a sort key.
+export function buildPriceKey(userId: string, baseUrl: string, watchId: string): Key {
+  const addressHash = createHash('sha256').update(baseUrl).digest('hex')
+  return { pk: buildUserPk(userId), sk: `${PRICE_PREFIX}${watchId}#${addressHash}` }
 }
 
 export function insertConnector(connector: Connector): WriteOperation {
@@ -95,12 +99,16 @@ export function replaceConnector(previous: Connector, next: Connector): WriteOpe
   return { type: 'put', key: CONNECTOR_KEY, item: { ...next }, condition }
 }
 
-export function putPrice(userId: string, price: PriceCacheItem): WriteOperation {
-  return { type: 'put', key: buildPriceKey(userId, price.watch_id), item: { ...price } }
+export function insertPrice(userId: string, price: PriceCacheItem): WriteOperation {
+  const key = buildPriceKey(userId, price.base_url, price.watch_id)
+  return { type: 'put', key, item: { ...price }, condition: { type: 'not_exists' } }
 }
 
-export function removePrice(userId: string, watchId: string): WriteOperation {
-  return { type: 'delete', key: buildPriceKey(userId, watchId) }
+export function replacePrice(userId: string, previous: PriceCacheItem, next: PriceCacheItem): WriteOperation {
+  assertUpdatedLater(previous, next)
+  const key = buildPriceKey(userId, previous.base_url, previous.watch_id)
+  assertSameKey(key, buildPriceKey(userId, next.base_url, next.watch_id))
+  return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
 // Typed reads over the store. The casts are safe because only this API writes these items, always from
@@ -153,8 +161,13 @@ export class Repository {
     return (await this.store.get(CONNECTOR_KEY)) as Connector | null
   }
 
-  async getPrice(userId: string, watchId: string): Promise<PriceCacheItem | null> {
-    return (await this.store.get(buildPriceKey(userId, watchId))) as PriceCacheItem | null
+  async getPrice(userId: string, baseUrl: string, watchId: string): Promise<PriceCacheItem | null> {
+    return (await this.store.get(buildPriceKey(userId, baseUrl, watchId))) as PriceCacheItem | null
+  }
+
+  // Under every address the watch was ever read from, in no useful order.
+  async listWatchPrices(userId: string, watchId: string): Promise<PriceCacheItem[]> {
+    return (await this.store.query(buildUserPk(userId), `${PRICE_PREFIX}${watchId}#`)) as unknown as PriceCacheItem[]
   }
 
   async commit(operations: readonly WriteOperation[]): Promise<void> {

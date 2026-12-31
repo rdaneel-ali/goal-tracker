@@ -1,17 +1,29 @@
 import type { PriceView } from '@goal-tracker/shared/api'
-import { canAffordNow, isPriceFresh, isWatchId, parseBestResponse } from '@goal-tracker/shared/price-watch'
+import {
+  canAffordNow,
+  isCheckConclusive,
+  isPriceFresh,
+  isWatchId,
+  parseBestResponse,
+} from '@goal-tracker/shared/price-watch'
 import type { BestResponse, PriceCacheItem } from '@goal-tracker/shared/price-watch'
 import type { Cents, Connector, IsoTimestamp } from '@goal-tracker/shared/types'
 import type { RequestContext } from './context.ts'
-import { createPriceWatchClient, PriceWatchError, runWithDeadline } from './price-watch-client.ts'
+import { runWithDeadline } from './deadline.ts'
+import { createPriceWatchClient, PriceWatchError } from './price-watch-client.ts'
 import type { PriceWatchClient } from './price-watch-client.ts'
-import { putPrice, removePrice } from './repository.ts'
+import { insertPrice, replacePrice } from './repository.ts'
+import { compareText } from './sorting.ts'
 import { WriteConflictError } from './store.ts'
-import type { WriteOperation } from './store.ts'
+import { findUpdateTime } from './update-time.ts'
 
-// For everything a price view needs: the key read and the fetch (3 seconds each), plus the database calls,
-// which have no limit of their own. Leaves the rest of the Lambda's 10 seconds for the goal itself.
-const PRICE_VIEWS_TIMEOUT_MILLISECONDS = 7000
+// Price Watch checks once a day, so asking on every page load would only slow the page down.
+const PRICE_REUSE_MILLISECONDS = 15 * 60 * 1000
+// For each read of our own data. Always granted, however long earlier work took, because the saved price is the
+// fallback. Short, so that both reads still leave time to answer.
+const READ_TIMEOUT_MILLISECONDS = 1500
+// The price is already in hand, so a slow save never holds up the answer.
+const CACHE_WRITE_TIMEOUT_MILLISECONDS = 1000
 
 export interface PricedGoal {
   goal_id: string
@@ -19,43 +31,32 @@ export interface PricedGoal {
   balance: Cents | null // the bucket's balance now; null without a bucket, which keeps the badge off
 }
 
-type WatchedGoal = PricedGoal & { price_watch_id: string }
-
-// What Price Watch said about one watch: a price, that it has no such watch, or nothing usable.
-type WatchAnswer = { type: 'found'; price: PriceCacheItem } | { type: 'gone' | 'failed'; watchId: string }
+// The best the app knows about one watch: the live answer, or else the cached one.
+interface WatchPrice {
+  price: PriceCacheItem | null
+  isTracked: boolean // false once Price Watch says it no longer has the watch
+  isReliable: boolean // false keeps the badge off and makes completing a goal ask first
+}
 
 export async function loadEnabledConnector(ctx: RequestContext): Promise<Connector | null> {
   const connector = await ctx.deps.repo.getConnector()
   return connector?.enabled === true ? connector : null
 }
 
-// Prices only add to an answer, so a failure is logged by name and otherwise ignored.
+// By name only: a message could hold request data.
 function logFailure(action: 'Connector read' | 'Price cache read' | 'Price cache write', error: unknown): void {
   console.error(`${action} failed:`, error instanceof Error ? error.name : 'unknown')
 }
 
-async function saveToCache(ctx: RequestContext, operation: WriteOperation): Promise<void> {
-  try {
-    await ctx.deps.repo.commit([operation])
-  } catch (e) {
-    // A conflict means another request was saving the same price, so there's nothing to report.
-    if (!(e instanceof WriteConflictError)) logFailure('Price cache write', e)
-  }
+// Checked again, in case it was stored under an older version of the contract.
+function parseCachedPrice(cached: PriceCacheItem, watchId: string): PriceCacheItem | null {
+  if (cached.response === null) return cached
+  const response = parseBestResponse(cached.response)
+  return response?.watch_id === watchId ? { ...cached, response } : null
 }
 
-// For a watch Price Watch no longer has. Never fails: the caller's own answer matters more.
-export async function forgetPrice(ctx: RequestContext, watchId: string): Promise<void> {
-  await saveToCache(ctx, removePrice(ctx.userId, watchId))
-}
-
-// Each on its own, so one that fails doesn't stop the others.
-async function saveAnswers(ctx: RequestContext, answers: readonly WatchAnswer[]): Promise<void> {
-  await Promise.all(
-    answers.map(async (answer) => {
-      if (answer.type === 'found') await saveToCache(ctx, putPrice(ctx.userId, answer.price))
-      if (answer.type === 'gone') await forgetPrice(ctx, answer.watchId)
-    }),
-  )
+function hasConclusiveCheck({ response }: PriceCacheItem): boolean {
+  return response !== null && isCheckConclusive(response)
 }
 
 async function readCachedPrice(
@@ -64,96 +65,196 @@ async function readCachedPrice(
   watchId: string,
 ): Promise<PriceCacheItem | null> {
   try {
-    const cached = await ctx.deps.repo.getPrice(ctx.userId, watchId)
-    if (cached === null) return null
-    // From before the connector was pointed at another Price Watch or key.
-    if (cached.base_url !== connector.base_url || cached.key_parameter !== connector.key_parameter) return null
-    // Checked again, in case it was stored under an older version of the contract.
-    const response = parseBestResponse(cached.response)
-    return response?.watch_id === watchId ? { ...cached, response } : null
+    const cached = await runWithDeadline(READ_TIMEOUT_MILLISECONDS, () =>
+      ctx.deps.repo.getPrice(ctx.userId, connector.base_url, watchId),
+    )
+    return cached === null ? null : parseCachedPrice(cached, watchId)
   } catch (e) {
     logFailure('Price cache read', e)
     return null
   }
 }
 
-async function askForPrice(
-  client: PriceWatchClient,
-  connector: Connector,
-  watchId: string,
-  now: IsoTimestamp,
-): Promise<WatchAnswer> {
-  // An ID such as ".." would change the path, so it's never sent.
-  if (!isWatchId(watchId)) return { type: 'gone', watchId }
+// For when the connector can't be read, so the address in use isn't known. The saved records can't tell either: an
+// address that never answered has none, and a mistyped one may have answered last. So it's the last saved price from
+// any address, shown with its date and never relied on.
+async function readNewestCachedPrice(ctx: RequestContext, watchId: string): Promise<PriceCacheItem | null> {
   try {
-    const { base_url, key_parameter } = connector
-    const response = await client.fetchBest(watchId)
-    return { type: 'found', price: { watch_id: watchId, base_url, key_parameter, response, fetched_at: now } }
+    const saved = await runWithDeadline(READ_TIMEOUT_MILLISECONDS, () =>
+      ctx.deps.repo.listWatchPrices(ctx.userId, watchId),
+    )
+    const prices = saved
+      .flatMap((cached) => parseCachedPrice(cached, watchId) ?? [])
+      .sort((first, second) => compareText(second.fetched_at, first.fetched_at))
+    return prices.find(hasConclusiveCheck) ?? prices[0] ?? null
   } catch (e) {
-    // Already logged by the client.
-    return { type: e instanceof PriceWatchError && e.status === 404 ? 'gone' : 'failed', watchId }
-  }
-}
-
-// The live answer for each watch, or null if Price Watch no longer has it. Only when Price Watch gives no
-// usable answer does the cached one count. `watchIds` must be distinct.
-async function loadPrices(
-  ctx: RequestContext,
-  connector: Connector,
-  watchIds: readonly string[],
-): Promise<Map<string, PriceCacheItem | null>> {
-  const client = createPriceWatchClient(ctx, connector)
-  const answers = await Promise.all(watchIds.map((watchId) => askForPrice(client, connector, watchId, ctx.now)))
-  await saveAnswers(ctx, answers)
-  const prices = await Promise.all(
-    answers.map(async (answer): Promise<[string, PriceCacheItem | null]> => {
-      if (answer.type === 'found') return [answer.price.watch_id, answer.price]
-      const { type, watchId } = answer
-      return [watchId, type === 'gone' ? null : await readCachedPrice(ctx, connector, watchId)]
-    }),
-  )
-  return new Map(prices)
-}
-
-function buildPriceView(price: PriceCacheItem | null, balance: Cents | null, now: IsoTimestamp): PriceView {
-  const response = price?.response ?? null
-  return {
-    response,
-    fetched_at: price?.fetched_at ?? null,
-    is_stale: !isPriceFresh(response?.checked_at ?? null, now),
-    can_afford_now: response !== null && balance !== null && canAffordNow(response, balance, now),
-  }
-}
-
-// A goal that was just saved must still be returned, so a failed read counts as no connector.
-async function loadConnectorForViews(ctx: RequestContext): Promise<Connector | null> {
-  try {
-    return await loadEnabledConnector(ctx)
-  } catch (e) {
-    logFailure('Connector read', e)
+    logFailure('Price cache read', e)
     return null
   }
 }
 
-async function loadWatchedGoalViews(
-  ctx: RequestContext,
-  watchedGoals: readonly WatchedGoal[],
-): Promise<Map<string, PriceView>> {
-  const connector = await loadConnectorForViews(ctx)
-  if (connector === null) return new Map()
-  const watchIds = [...new Set(watchedGoals.map((goal) => goal.price_watch_id))]
-  const prices = await loadPrices(ctx, connector, watchIds)
-  return new Map(
-    watchedGoals.map((goal) => [
-      goal.goal_id,
-      buildPriceView(prices.get(goal.price_watch_id) ?? null, goal.balance, ctx.now),
-    ]),
-  )
+// A failed check says nothing about the price, but the watch's name and target in the same answer are current.
+function applyWatchDetails(response: BestResponse, { name, target_price }: BestResponse): BestResponse {
+  const { best } = response
+  return { ...response, name, target_price, best: best && { ...best, meets_target: best.price <= target_price } }
 }
 
-// A view for every goal with a watch, keyed by goal_id; empty without an enabled connector, or when loading
-// takes too long. Pass only open goals: the badge means nothing on a closed one. Never fails because of the
-// connector, Price Watch, SSM or the cache.
+// A later request was answered first. Its word on the watch stands (tracked or not, name, target), but if this
+// request's answer has the newer price, that price does. A 404 brings no name or target.
+function combineWithNewer(own: PriceCacheItem, newer: PriceCacheItem): PriceCacheItem {
+  if (own.response === null || !hasConclusiveCheck(own)) return newer
+  if (hasConclusiveCheck(newer) && newer.fetched_at >= own.fetched_at) return newer
+  const response =
+    newer.is_tracked && newer.response !== null ? applyWatchDetails(own.response, newer.response) : own.response
+  return { ...own, response, is_tracked: newer.is_tracked }
+}
+
+// Saves what Price Watch answered, and returns the latest that's known, with any newer request's answer included.
+// `applyAnswer` gets the cached price as it is now, not as it was before asking. Never fails: if the cache does, the
+// answer is applied to `cachedBefore`.
+async function recordAnswer(
+  ctx: RequestContext,
+  connector: Connector,
+  watchId: string,
+  cachedBefore: PriceCacheItem | null,
+  applyAnswer: (cached: PriceCacheItem | null) => PriceCacheItem,
+): Promise<PriceCacheItem> {
+  const { repo } = ctx.deps
+  let latest = applyAnswer(cachedBefore)
+  async function saveAnswer(attemptsLeft: number): Promise<void> {
+    const stored = await repo.getPrice(ctx.userId, connector.base_url, watchId)
+    const cached = stored && parseCachedPrice(stored, watchId)
+    if (stored !== null && cached === null) {
+      // Stored in a form this version can't read. It stays until there's a real answer to replace it.
+      if (stored.updated_at > ctx.now || !hasConclusiveCheck(applyAnswer(null))) return
+    }
+    const isCachedNewer = cached !== null && cached.updated_at > ctx.now
+    const answer = isCachedNewer ? combineWithNewer(applyAnswer(null), cached) : applyAnswer(cached)
+    if (answer === cached) {
+      latest = answer
+      return
+    }
+    const next = { ...answer, updated_at: stored === null ? ctx.now : findUpdateTime(ctx.now, stored) }
+    latest = next
+    try {
+      await repo.commit([stored === null ? insertPrice(ctx.userId, next) : replacePrice(ctx.userId, stored, next)])
+    } catch (e) {
+      // Another request saved in between, so look again.
+      if (!(e instanceof WriteConflictError) || attemptsLeft === 1) throw e
+      await saveAnswer(attemptsLeft - 1)
+    }
+  }
+  try {
+    await runWithDeadline(CACHE_WRITE_TIMEOUT_MILLISECONDS, () => saveAnswer(3))
+  } catch (e) {
+    logFailure('Price cache write', e)
+  }
+  return latest
+}
+
+// For a 404 from Price Watch. The last price stays, marked, and never counts for the badge.
+export function recordMissingWatch(
+  ctx: RequestContext,
+  connector: Connector,
+  watchId: string,
+  cachedBefore: PriceCacheItem | null = null,
+): Promise<PriceCacheItem> {
+  const answer = { is_tracked: false, updated_at: ctx.now }
+  const withoutPrice = { watch_id: watchId, base_url: connector.base_url, response: null, fetched_at: ctx.now }
+  return recordAnswer(ctx, connector, watchId, cachedBefore, (cached) => ({ ...(cached ?? withoutPrice), ...answer }))
+}
+
+// Whether Price Watch answered recently, a 404 or a failed check included.
+function isReusable(cached: PriceCacheItem, connector: Connector, now: IsoTimestamp): boolean {
+  // Answered before the connector changed, perhaps to another key.
+  if (cached.updated_at < connector.updated_at) return false
+  const ageMilliseconds = Date.parse(now) - Date.parse(cached.updated_at)
+  return ageMilliseconds >= 0 && ageMilliseconds < PRICE_REUSE_MILLISECONDS
+}
+
+function buildWatchPrice(price: PriceCacheItem | null, isTrackedWithoutPrice: boolean): WatchPrice {
+  const isTracked = price?.is_tracked ?? isTrackedWithoutPrice
+  return { price, isTracked, isReliable: isTracked }
+}
+
+// Price Watch's own answer, unless a recent cached one may be reused. Whenever that gives no price to go by, the
+// cached one, however old.
+async function loadPrice(
+  ctx: RequestContext,
+  client: PriceWatchClient,
+  connector: Connector,
+  watchId: string,
+  canReuse: boolean,
+): Promise<WatchPrice> {
+  // An ID such as ".." would change the path, so it's never sent.
+  if (!isWatchId(watchId)) return buildWatchPrice(null, false)
+  const cached = await readCachedPrice(ctx, connector, watchId)
+  if (canReuse && cached !== null && isReusable(cached, connector, ctx.now)) return buildWatchPrice(cached, true)
+  try {
+    const response = await client.fetchBest(watchId)
+    const answer = { is_tracked: true, updated_at: ctx.now }
+    const price = { watch_id: watchId, base_url: connector.base_url, response, fetched_at: ctx.now, ...answer }
+    const latest = await recordAnswer(ctx, connector, watchId, cached, (saved) =>
+      !saved?.response || isCheckConclusive(response)
+        ? price
+        : { ...saved, response: applyWatchDetails(saved.response, response), ...answer },
+    )
+    return buildWatchPrice(latest, true)
+  } catch (e) {
+    // Already logged by the client.
+    if (!(e instanceof PriceWatchError)) throw e
+    if (e.status !== 404) {
+      // Asking can take seconds, and another request may have saved a newer answer meanwhile.
+      return buildWatchPrice((await readCachedPrice(ctx, connector, watchId)) ?? cached, true)
+    }
+    return buildWatchPrice(await recordMissingWatch(ctx, connector, watchId, cached), false)
+  }
+}
+
+function buildPriceView(
+  { price, isTracked, isReliable }: WatchPrice,
+  balance: Cents | null,
+  now: IsoTimestamp,
+): PriceView {
+  const response = price?.response ?? null
+  return {
+    response,
+    fetched_at: response === null ? null : (price?.fetched_at ?? null),
+    is_tracked: isTracked,
+    is_stale: !isPriceFresh(response?.checked_at ?? null, now),
+    can_afford_now: isReliable && response !== null && balance !== null && canAffordNow(response, balance, now),
+  }
+}
+
+// One lookup per distinct watch, each on its own, so a slow one never holds back the others' prices.
+async function loadPrices(
+  ctx: RequestContext,
+  watchIds: ReadonlySet<string>,
+  canReuse: boolean,
+): Promise<Map<string, WatchPrice>> {
+  let connector: Connector | null
+  try {
+    connector = await runWithDeadline(READ_TIMEOUT_MILLISECONDS, () => loadEnabledConnector(ctx))
+  } catch (e) {
+    // Not the same as having no connector, which hides the price panel.
+    logFailure('Connector read', e)
+    const savedPrices = [...watchIds].map(async (watchId) => {
+      const price = await readNewestCachedPrice(ctx, watchId)
+      return [watchId, { price, isTracked: price?.is_tracked ?? true, isReliable: false }] as const
+    })
+    return new Map(await Promise.all(savedPrices))
+  }
+  if (connector === null) return new Map()
+  const client = createPriceWatchClient(ctx, connector)
+  const prices = [...watchIds].map(
+    async (watchId) => [watchId, await loadPrice(ctx, client, connector, watchId, canReuse)] as const,
+  )
+  return new Map(await Promise.all(prices))
+}
+
+// A view for every goal with a watch, keyed by goal_id; empty without an enabled connector. Pass only open
+// goals: the badge means nothing on a closed one. Never fails because of the connector, Price Watch, SSM or
+// the cache: a goal that was just saved must still be returned.
 export async function loadPriceViews(
   ctx: RequestContext,
   goals: readonly PricedGoal[],
@@ -161,24 +262,25 @@ export async function loadPriceViews(
   if (new Set(goals.map((goal) => goal.goal_id)).size !== goals.length) {
     throw new RangeError('A goal is listed twice')
   }
-  const watchedGoals = goals.flatMap(({ goal_id, price_watch_id, balance }) =>
-    price_watch_id === undefined ? [] : [{ goal_id, price_watch_id, balance }],
+  const watchIds = new Set(goals.flatMap((goal) => goal.price_watch_id ?? []))
+  if (watchIds.size === 0) return new Map()
+  const prices = await loadPrices(ctx, watchIds, true)
+  return new Map(
+    goals.flatMap(({ goal_id, price_watch_id, balance }) => {
+      const price = price_watch_id === undefined ? undefined : prices.get(price_watch_id)
+      return price === undefined ? [] : [[goal_id, buildPriceView(price, balance, ctx.now)] as const]
+    }),
   )
-  if (watchedGoals.length === 0) return new Map()
-  try {
-    return await runWithDeadline(PRICE_VIEWS_TIMEOUT_MILLISECONDS, () => loadWatchedGoalViews(ctx, watchedGoals))
-  } catch (e) {
-    // Only the deadline ends up here as a PriceWatchError; anything else is a bug and must surface.
-    if (!(e instanceof PriceWatchError)) throw e
-    console.error(`Price load failed: ${e.message}`)
-    return new Map()
-  }
 }
 
-// For completing a goal: the same answer the price panel shows, so canAffordNow agrees with the badge.
-// It may be a cached, stale one; canAffordNow refuses those.
-export async function loadBestResponse(ctx: RequestContext, watchId: string): Promise<BestResponse | null> {
-  const connector = await loadEnabledConnector(ctx)
-  if (connector === null) return null
-  return (await loadPrices(ctx, connector, [watchId])).get(watchId)?.response ?? null
+// For completing a goal, which is permanent, so it always asks Price Watch instead of reusing a recent price.
+// 'unknown' means there's no price to rely on: none at all, only one checked more than 48 hours ago, only a failed
+// check, a watch that is no longer tracked, or a connector that can't be read.
+// Null means there's nothing to check, because no connector is enabled.
+export async function checkPrice(ctx: RequestContext, watchId: string): Promise<BestResponse | 'unknown' | null> {
+  const watchPrice = (await loadPrices(ctx, new Set([watchId]), false)).get(watchId)
+  if (watchPrice === undefined) return null
+  const response = watchPrice.price?.response ?? null
+  if (response === null || !watchPrice.isReliable || !isCheckConclusive(response)) return 'unknown'
+  return isPriceFresh(response.checked_at, ctx.now) ? response : 'unknown'
 }

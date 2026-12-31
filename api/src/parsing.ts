@@ -86,6 +86,11 @@ export function parseOneOf<T extends string>(options: readonly T[]): FieldParser
   }
 }
 
+export const parseBoolean: FieldParser<boolean> = (value, label) => {
+  if (typeof value !== 'boolean') throw createInvalidInputError(`${label} must be true or false`)
+  return value
+}
+
 export const parsePositiveCents: FieldParser<Cents> = (value, label) => {
   if (!isCents(value) || value < 1 || value > MAX_CENTS) {
     throw createInvalidInputError(`${label} must be a whole number of cents from 1 to ${MAX_CENTS}`)

@@ -31,3 +31,7 @@ export function createForbiddenError(): HttpError {
 export function createUnavailableError(): HttpError {
   return new HttpError(502, 'price_watch_unavailable', "Price Watch couldn't be reached.")
 }
+
+export function createTryAgainError(): HttpError {
+  return new HttpError(503, 'try_again', "This couldn't be finished, so nothing was recorded. Try again.")
+}

@@ -52,13 +52,15 @@ export interface ListingsResponse {
   listings: Listing[] // cheapest first
 }
 
-// Labelled with the connector it came from, so a price from one Price Watch is never shown under another.
+// The last answer about a watch. Labelled with the address it came from, so a price from one Price Watch is never
+// shown under another. Never deleted: it's what the app shows when there's no live answer.
 export interface PriceCacheItem {
   watch_id: string
   base_url: string
-  key_parameter: string
-  response: BestResponse
-  fetched_at: IsoTimestamp
+  response: BestResponse | null // null while Price Watch has only ever said it doesn't have the watch
+  fetched_at: IsoTimestamp // when `response` was received
+  is_tracked: boolean // false once Price Watch says it no longer has the watch
+  updated_at: IsoTimestamp // when Price Watch last gave an answer, that one included
 }
 
 type JsonRecord = Record<string, unknown>
@@ -180,6 +182,12 @@ function parseTimestampOrThrow(timestamp: IsoTimestamp, label: string): number {
   const milliseconds = parseTimestampToMilliseconds(timestamp)
   if (milliseconds === null) throw new RangeError(`Invalid ${label}: ${JSON.stringify(timestamp)}`)
   return milliseconds
+}
+
+// Whether the last check says anything about the price. An empty answer from a check that failed or never ran
+// doesn't mean nothing was found, so it must not replace a known price or count as one.
+export function isCheckConclusive(response: BestResponse): boolean {
+  return response.best !== null || (response.check_ok && response.checked_at !== null)
 }
 
 // Fresh means Price Watch's run happened within the last 48 hours. A check from the future

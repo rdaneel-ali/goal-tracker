@@ -3,6 +3,7 @@ import { CONNECTOR_TYPES } from '@goal-tracker/shared/types'
 import { createInvalidInputError } from '../errors.ts'
 import {
   MAX_NAME_LENGTH,
+  parseBoolean,
   parseJsonObject,
   parseOneOf,
   parsePatchObject,
@@ -32,11 +33,6 @@ const parseKeyParameter: FieldParser<string> = (value, label) => {
   if (typeof value !== 'string' || !KEY_PARAMETER_PATTERN.test(value)) {
     throw createInvalidInputError(`${label} must be /goal-tracker/connectors/ followed by a name`)
   }
-  return value
-}
-
-const parseBoolean: FieldParser<boolean> = (value, label) => {
-  if (typeof value !== 'boolean') throw createInvalidInputError(`${label} must be true or false`)
   return value
 }
 

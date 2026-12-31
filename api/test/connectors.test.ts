@@ -179,10 +179,26 @@ test('a failed test is 200 with last_test_ok false, and logs no key', async (t) 
     assert.ok(logged.includes(kind), kind)
 })
 
+test('a new base_url needs key_parameter sent with it, so the key never follows by accident', async () => {
+  const app = createTestApp()
+  await app.callAdmin('POST', PATH, NEW_CONNECTOR)
+  const refused = await app.callAdmin('PATCH', ONE_PATH, { base_url: 'https://other.example.com' })
+  assert.equal(refused.status, 400)
+  assert.equal(readErrorCode(refused), 'invalid_input')
+  assert.equal((await app.callAdmin<Connector[]>('GET', PATH)).body[0]?.base_url, BASE_URL)
+  // The same address, in a form that is stored the same way, is no move.
+  assert.equal((await app.callAdmin('PATCH', ONE_PATH, { base_url: `${BASE_URL}/` })).status, 200)
+  const move = { base_url: 'https://other.example.com', key_parameter: KEY_PARAMETER }
+  const moved = await app.callAdmin<Connector>('PATCH', ONE_PATH, move)
+  assert.equal(moved.status, 200)
+  assert.equal(moved.body.base_url, move.base_url)
+})
+
 test('changing base_url or key_parameter drops the old test result; a rename keeps it', async () => {
   const app = createTestApp()
   await app.callAdmin('POST', PATH, NEW_CONNECTOR)
-  for (const changes of [{ base_url: 'https://other.example.com' }, { key_parameter: `${KEY_PARAMETER}-2` }]) {
+  const moves = [{ base_url: 'https://other.example.com', key_parameter: KEY_PARAMETER }]
+  for (const changes of [...moves, { key_parameter: `${KEY_PARAMETER}-2` }]) {
     await app.callAdmin('POST', `${ONE_PATH}/test`)
     const renamed = await app.callAdmin<Connector>('PATCH', ONE_PATH, { name: 'Renamed' })
     assert.equal(renamed.body.last_test_ok, true)
@@ -195,7 +211,8 @@ test('a test result for a connector that changed meanwhile is 409 and not stored
   const app = createTestApp()
   await app.callAdmin('POST', PATH, NEW_CONNECTOR)
   app.setTime(LATER_TIME)
-  app.store.beforeTransact = () => app.callAdmin('PATCH', ONE_PATH, { base_url: 'https://other.example.com' })
+  const move = { base_url: 'https://other.example.com', key_parameter: KEY_PARAMETER }
+  app.store.beforeTransact = () => app.callAdmin('PATCH', ONE_PATH, move)
   const result = await app.callAdmin('POST', `${ONE_PATH}/test`)
   assert.equal(result.status, 409)
   assert.equal(readErrorCode(result), 'edit_conflict')
@@ -211,4 +228,59 @@ test('connector writes at the same moment as the last one still get their own up
   const updateTimes = [created, patched, tested].map((result) => result.body.updated_at)
   assert.equal(new Set(updateTimes).size, 3)
   assert.deepEqual(updateTimes, updateTimes.toSorted())
+})
+
+test('a connection test that runs out of time records nothing and says to try again', async (t) => {
+  t.mock.method(console, 'error', () => undefined)
+  const app = createTestApp()
+  await app.callAdmin('POST', PATH, NEW_CONNECTOR)
+  const before = (await app.callAdmin<Connector[]>('GET', PATH)).body
+  // Reading the connector takes 6 seconds, so Price Watch is never given a fair chance.
+  app.store.afterRead = {
+    skPrefix: 'CONNECTOR#',
+    runRace: () => {
+      app.setTime('2026-11-11T20:00:06.000Z')
+      return Promise.resolve()
+    },
+  }
+  app.priceWatch.answer = () => new Promise<never>(() => undefined)
+  const result = await app.callAdmin('POST', `${ONE_PATH}/test`)
+  assert.equal(result.status, 503)
+  assert.equal(readErrorCode(result), 'try_again')
+  assert.deepEqual((await app.callAdmin('GET', PATH)).body, before)
+})
+
+test('a connection test that cannot read the key in time keeps the last result', async (t) => {
+  t.mock.method(console, 'error', () => undefined)
+  const app = createTestApp()
+  await app.callAdmin('POST', PATH, NEW_CONNECTOR)
+  await app.callAdmin('POST', `${ONE_PATH}/test`)
+  const before = (await app.callAdmin<Connector[]>('GET', PATH)).body
+  assert.equal(before[0]?.last_test_ok, true)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  app.priceWatch.readKey = () => new Promise<never>(() => undefined)
+  const pending = app.callAdmin('POST', `${ONE_PATH}/test`)
+  await new Promise(setImmediate)
+  t.mock.timers.tick(3000)
+  const result = await pending
+  assert.equal(result.status, 503)
+  assert.equal(readErrorCode(result), 'try_again')
+  assert.deepEqual((await app.callAdmin('GET', PATH)).body, before)
+})
+
+test('a passing AWS problem with the key is not a failed connection test; a missing key is', async (t) => {
+  t.mock.method(console, 'error', () => undefined)
+  const app = createTestApp()
+  await app.callAdmin('POST', PATH, NEW_CONNECTOR)
+  await app.callAdmin('POST', `${ONE_PATH}/test`)
+  const failWith = (name: string) => {
+    app.priceWatch.readKey = () => Promise.reject(Object.assign(new Error('details'), { name }))
+  }
+  failWith('ThrottlingException')
+  assert.equal(readErrorCode(await app.callAdmin('POST', `${ONE_PATH}/test`)), 'try_again')
+  assert.equal((await app.callAdmin<Connector[]>('GET', PATH)).body[0]?.last_test_ok, true)
+  for (const name of ['ParameterNotFound', 'AccessDeniedException']) {
+    failWith(name)
+    assert.equal((await app.callAdmin<Connector>('POST', `${ONE_PATH}/test`)).body.last_test_ok, false, name)
+  }
 })

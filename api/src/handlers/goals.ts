@@ -5,6 +5,7 @@ import {
   cancelPlannedGoal,
   completeGoal as completeActiveGoal,
   connectGoal as connectPlannedGoal,
+  isAmountReached,
   isGoalClosed,
 } from '@goal-tracker/shared/lifecycle'
 import type { GoalWithBucket } from '@goal-tracker/shared/lifecycle'
@@ -14,9 +15,9 @@ import type { RequestContext, RouteHandler } from '../context.ts'
 import { createConflictError } from '../errors.ts'
 import { buildGoalView } from '../goal-view.ts'
 import { applyChanges } from '../patch.ts'
-import { loadBestResponse, loadPriceViews } from '../prices.ts'
+import { checkPrice, loadPriceViews } from '../prices.ts'
 import { insertGoal, replaceBucket, replaceGoal } from '../repository.ts'
-import { parseConnectGoal, parseCreateGoal, parseUpdateGoal } from '../requests/goals.ts'
+import { parseCompleteGoal, parseConnectGoal, parseCreateGoal, parseUpdateGoal } from '../requests/goals.ts'
 import { sortEntriesNewestFirst, sortOldestFirst } from '../sorting.ts'
 import { WriteConflictError } from '../store.ts'
 import { findDateInTimeZone } from '../time.ts'
@@ -195,17 +196,26 @@ export const connectGoal: RouteHandler = async (ctx) => {
 }
 
 export const completeGoal: RouteHandler = async (ctx) => {
+  const { allow_unknown_price: isUnknownPriceAllowed = false } = parseCompleteGoal(ctx.body)
   const goal = await requireOpenGoal(ctx)
   if (goal.status !== 'active') {
     throw createConflictError('goal_not_active', 'Connect a bucket before completing this goal.')
   }
   // Before the balance: Price Watch can take seconds, and an entry added meanwhile would fail the write.
   const watchId = goal.linked_item?.price_watch_id
-  const price = watchId === undefined ? null : await loadBestResponse(ctx, watchId)
+  const price = watchId === undefined ? null : await checkPrice(ctx, watchId)
   const held = await loadHeldBucket(ctx, goal)
+  // The reason is permanent, so it's never a guess. Once the target is reached, no price can change it.
+  if (price === 'unknown' && !isUnknownPriceAllowed && !isAmountReached(goal, held.balance)) {
+    throw createConflictError(
+      'price_unknown',
+      "The price can't be confirmed. Try again, or complete without it. If its watch is no longer tracked, trying again won't help.",
+    )
+  }
   const today = await loadToday(ctx)
   const updateTime = findUpdateTime(ctx.now, goal, held.bucket)
-  const closed = completeActiveGoal(goal, held.bucket, held.balance, today, price, updateTime)
+  const knownPrice = price === 'unknown' ? null : price
+  const closed = completeActiveGoal(goal, held.bucket, held.balance, today, knownPrice, updateTime)
   await commitGoalAndBucket(ctx, { goal, bucket: held.bucket }, closed)
   return { status: 200, body: buildGoalView(closed.goal, closed.bucket, held.entries, today) }
 }

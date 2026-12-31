@@ -17,10 +17,11 @@ export interface GoalStats {
 }
 
 // What the API returns for a goal's price panel. Absent when no connector is enabled
-// or the goal has no watch.
+// or the goal has no watch. When there's no live answer, it's the last saved one.
 export interface PriceView {
   response: BestResponse | null // null shows "Price unavailable"
   fetched_at: IsoTimestamp | null // when Goal Tracker last got a good answer; only the "as of" label
+  is_tracked: boolean // false shows "No longer tracked": Price Watch doesn't have the watch, so no badge
   // Exactly !isPriceFresh(checked_at, now): true when the check is more than 48 hours old, when there has
   // been no check yet, or when checked_at is in the future. Never measured from fetched_at.
   // A stale price is shown, but never turns on the badge.
@@ -58,7 +59,9 @@ export const ERROR_CODES = [
   'goal_not_active',
   'goal_closed',
   'connector_exists',
+  'price_unknown', // completing needs a price that can't be checked; see CompleteGoalRequest
   'edit_conflict', // the record changed since it was read; reload and try again
+  'try_again', // couldn't be finished for a passing reason, and nothing was recorded
   'price_watch_unavailable', // no good answer from Price Watch, which is not the same as no watches
   'internal',
 ] as const
@@ -91,6 +94,12 @@ export interface ConnectGoalRequest {
   bucket_id: string
 }
 
+// The body is optional. A completed goal's reason is permanent, so completing fails with price_unknown when the
+// price could decide it and can't be checked. Sending true completes it anyway.
+export interface CompleteGoalRequest {
+  allow_unknown_price?: boolean
+}
+
 // The bucket comes from the path: /api/buckets/:bucket_id/entries
 export type CreateEntryRequest = Pick<Entry, 'type' | 'amount' | 'date' | 'note'>
 
@@ -105,7 +114,7 @@ export type CreateConnectorRequest = Pick<Connector, 'type' | 'name' | 'base_url
 
 export interface UpdateConnectorRequest {
   name?: string
-  base_url?: string
+  base_url?: string // a new address needs key_parameter too, even if the key stays the same
   key_parameter?: string
   enabled?: boolean
 }

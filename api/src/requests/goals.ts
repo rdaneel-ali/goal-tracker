@@ -1,8 +1,14 @@
-import type { ConnectGoalRequest, CreateGoalRequest, UpdateGoalRequest } from '@goal-tracker/shared/api'
+import type {
+  CompleteGoalRequest,
+  ConnectGoalRequest,
+  CreateGoalRequest,
+  UpdateGoalRequest,
+} from '@goal-tracker/shared/api'
 import type { LinkedItem } from '@goal-tracker/shared/types'
 import { createInvalidInputError } from '../errors.ts'
 import {
   MAX_NAME_LENGTH,
+  parseBoolean,
   parseDate,
   parseId,
   parseJsonObject,
@@ -62,4 +68,9 @@ export function parseUpdateGoal(text: string | undefined): UpdateGoalRequest {
 export function parseConnectGoal(text: string | undefined): ConnectGoalRequest {
   const raw = parseJsonObject(text, ['bucket_id'])
   return { bucket_id: readRequired(raw, 'bucket_id', parseId) }
+}
+
+export function parseCompleteGoal(text: string | undefined): CompleteGoalRequest {
+  if (text === undefined || text.trim() === '') return {}
+  return readOptional(parseJsonObject(text, ['allow_unknown_price']), 'allow_unknown_price', parseBoolean)
 }

@@ -4,10 +4,13 @@ import { parseBestResponse, parseListingsResponse, parseWatchSummaries } from '@
 import type { BestResponse, ListingsResponse, WatchSummary } from '@goal-tracker/shared/price-watch'
 import type { Connector } from '@goal-tracker/shared/types'
 import type { RequestContext } from './context.ts'
+import { DeadlineError, runWithDeadline } from './deadline.ts'
 
-// Each limit is its own; together they stay inside the Lambda's 10 seconds.
+// Each step gets this long, and both together end by the limit on the whole request. That leaves half of the
+// Lambda's 10 seconds to use a cached price, and to answer or save.
 const KEY_TIMEOUT_MILLISECONDS = 3000
 const FETCH_TIMEOUT_MILLISECONDS = 3000
+const REQUEST_LIMIT_MILLISECONDS = 5000
 // Far above any real answer, and small enough that a cached price fits in a DynamoDB item (400 KB).
 const MAX_ANSWER_BYTES = 256 * 1024
 
@@ -18,7 +21,8 @@ export interface PriceWatchDeps {
   readKey: KeyReader
 }
 
-export type FailureKind = 'key' | 'key_timeout' | 'timeout' | 'status' | 'bad_answer' | 'unreachable'
+export type FailureKind =
+  'key' | 'key_timeout' | 'key_unavailable' | 'timeout' | 'out_of_time' | 'status' | 'bad_answer' | 'unreachable'
 
 // Carries the kind of failure and at most an HTTP status or an error's name, never its message: that could
 // quote the request, key included.
@@ -48,35 +52,41 @@ export function createSsmKeyReader(client: SSMClient): KeyReader {
   }
 }
 
-// Gives up after the limit even if `run` ignores the signal.
-export async function runWithDeadline<T>(milliseconds: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new PriceWatchError('timeout'))
-      controller.abort()
-    }, milliseconds)
-  })
+// Ends by the limit on the whole request, however long earlier work took. A step cut short by that fails as
+// out_of_time, which says nothing about the service it was waiting for.
+async function runWithinRequest<T>(
+  ctx: RequestContext,
+  milliseconds: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const timeLeft = REQUEST_LIMIT_MILLISECONDS - (ctx.deps.clock().getTime() - Date.parse(ctx.now))
+  if (timeLeft <= 0) throw new PriceWatchError('out_of_time')
   try {
-    return await Promise.race([run(controller.signal), deadline])
-  } finally {
-    clearTimeout(timer)
-    // Also drops the rest of an answer that wasn't read to the end.
-    controller.abort()
+    return await runWithDeadline(Math.min(milliseconds, timeLeft), run)
+  } catch (e) {
+    if (!(e instanceof DeadlineError)) throw e
+    throw new PriceWatchError(timeLeft < milliseconds ? 'out_of_time' : 'timeout')
   }
 }
 
 // One read per request and parameter, shared by every call the request makes.
 const keysByRequest = new WeakMap<RequestContext, Map<string, Promise<string>>>()
 
-async function readKeyWithin(deps: PriceWatchDeps, parameterName: string): Promise<string> {
+// What SSM answers when the connector is set up wrong. Anything else, such as throttling, passes by itself.
+const KEY_SETUP_ERRORS = ['ParameterNotFound', 'AccessDeniedException', 'InvalidKeyId']
+
+async function readKeyWithin(ctx: RequestContext, parameterName: string): Promise<string> {
   try {
-    const key = await runWithDeadline(KEY_TIMEOUT_MILLISECONDS, (signal) => deps.readKey(parameterName, signal))
+    const key = await runWithinRequest(ctx, KEY_TIMEOUT_MILLISECONDS, (signal) =>
+      ctx.deps.priceWatch.readKey(parameterName, signal),
+    )
     if (key === '') throw new PriceWatchError('key', 'empty')
     return key
   } catch (e) {
-    if (!(e instanceof PriceWatchError)) throw new PriceWatchError('key', e instanceof Error ? e.name : 'unknown')
+    if (!(e instanceof PriceWatchError)) {
+      const name = e instanceof Error ? e.name : 'unknown'
+      throw new PriceWatchError(KEY_SETUP_ERRORS.includes(name) ? 'key' : 'key_unavailable', name)
+    }
     throw e.kind === 'timeout' ? new PriceWatchError('key_timeout') : e
   }
 }
@@ -84,7 +94,7 @@ async function readKeyWithin(deps: PriceWatchDeps, parameterName: string): Promi
 function readRequestKey(ctx: RequestContext, parameterName: string): Promise<string> {
   const keys = keysByRequest.get(ctx) ?? new Map<string, Promise<string>>()
   keysByRequest.set(ctx, keys)
-  const key = keys.get(parameterName) ?? readKeyWithin(ctx.deps.priceWatch, parameterName)
+  const key = keys.get(parameterName) ?? readKeyWithin(ctx, parameterName)
   keys.set(parameterName, key)
   return key
 }
@@ -102,10 +112,14 @@ async function readJson(response: Response): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
-async function fetchJson(deps: PriceWatchDeps, url: string, key: string): Promise<unknown> {
-  return runWithDeadline(FETCH_TIMEOUT_MILLISECONDS, async (signal) => {
+async function fetchJson(ctx: RequestContext, url: string, key: string): Promise<unknown> {
+  return runWithinRequest(ctx, FETCH_TIMEOUT_MILLISECONDS, async (signal) => {
     // A redirect is an error, so the key never travels to wherever it points.
-    const response = await deps.fetch(url, { headers: { Authorization: `Bearer ${key}` }, redirect: 'error', signal })
+    const response = await ctx.deps.priceWatch.fetch(url, {
+      headers: { Authorization: `Bearer ${key}` },
+      redirect: 'error',
+      signal,
+    })
     if (response.status !== 200) throw new PriceWatchError('status', response.status)
     return readJson(response)
   })
@@ -121,7 +135,7 @@ export function createPriceWatchClient(ctx: RequestContext, connector: Connector
   async function requestAnswer<T>(path: string, parse: (value: unknown) => T | null): Promise<T> {
     try {
       const key = await readRequestKey(ctx, connector.key_parameter)
-      const answer = parse(await fetchJson(ctx.deps.priceWatch, `${connector.base_url}${path}`, key))
+      const answer = parse(await fetchJson(ctx, `${connector.base_url}${path}`, key))
       if (answer === null) throw new PriceWatchError('bad_answer')
       return answer
     } catch (e) {

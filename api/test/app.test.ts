@@ -54,7 +54,9 @@ test('an unexpected failure is logged and sent as 500 with no details', async (t
   app.store.query = () => Promise.reject(new Error('table internals'))
   const result = await app.call('GET', '/api/buckets')
   assert.equal(result.status, 500)
-  assert.deepEqual(result.body, { error: { code: 'internal', message: 'Something went wrong.' } })
+  assert.deepEqual(result.body, {
+    error: { code: 'internal', message: "This couldn't be loaded. Nothing was changed. Try again." },
+  })
   assert.match(String(logError.mock.calls[0]?.arguments[1]), /table internals/)
 })
 
@@ -118,4 +120,13 @@ test('a response past half the Lambda size limit is still sent, and logs a warni
     String(warn.mock.calls[0]?.arguments[0]),
     /^Large response: GET \/api\/buckets\/:bucket_id sent \d+ bytes/,
   )
+})
+
+test('a failed load says that nothing was changed and to try again', async (t) => {
+  t.mock.method(console, 'error', () => undefined)
+  const app = createTestApp()
+  app.store.get = () => Promise.reject(new Error('throttled'))
+  const result = await app.call<{ error: { message: string } }>('GET', '/api/watches')
+  assert.equal(result.status, 500)
+  assert.equal(result.body.error.message, "This couldn't be loaded. Nothing was changed. Try again.")
 })

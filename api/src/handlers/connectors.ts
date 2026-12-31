@@ -1,12 +1,15 @@
 import type { Connector } from '@goal-tracker/shared/types'
 import type { RequestContext, RouteHandler } from '../context.ts'
-import { createConflictError, createNotFoundError } from '../errors.ts'
+import { createConflictError, createInvalidInputError, createNotFoundError, createTryAgainError } from '../errors.ts'
 import { applyChanges } from '../patch.ts'
-import { createPriceWatchClient } from '../price-watch-client.ts'
+import { createPriceWatchClient, PriceWatchError } from '../price-watch-client.ts'
+import type { FailureKind } from '../price-watch-client.ts'
 import { insertConnector, replaceConnector } from '../repository.ts'
 import { parseCreateConnector, parseUpdateConnector } from '../requests/connectors.ts'
 import { WriteConflictError } from '../store.ts'
 import { findUpdateTime } from '../update-time.ts'
+
+const UNASKED_KINDS: readonly FailureKind[] = ['key_timeout', 'key_unavailable', 'out_of_time']
 
 async function requireConnector(ctx: RequestContext): Promise<Connector> {
   const connector = await ctx.deps.repo.getConnector()
@@ -34,9 +37,12 @@ export const createConnector: RouteHandler = async (ctx) => {
 export const updateConnector: RouteHandler = async (ctx) => {
   const changes = parseUpdateConnector(ctx.body)
   const connector = await requireConnector(ctx)
-  const isRepointed =
-    (changes.base_url ?? connector.base_url) !== connector.base_url ||
-    (changes.key_parameter ?? connector.key_parameter) !== connector.key_parameter
+  const hasNewAddress = (changes.base_url ?? connector.base_url) !== connector.base_url
+  // The key goes wherever base_url points, so sending it to a new address must be a deliberate choice.
+  if (hasNewAddress && changes.key_parameter === undefined) {
+    throw createInvalidInputError('Send key_parameter again when changing base_url')
+  }
+  const isRepointed = hasNewAddress || (changes.key_parameter ?? connector.key_parameter) !== connector.key_parameter
   const updatedConnector = applyChanges(connector, {
     ...changes,
     // An old test says nothing about a new address or key.
@@ -53,8 +59,9 @@ export const testConnector: RouteHandler = async (ctx) => {
   let isAnswering = true
   try {
     await createPriceWatchClient(ctx, connector).fetchWatches()
-  } catch {
-    // Already logged by the client.
+  } catch (e) {
+    // Already logged by the client. If Price Watch had no fair chance to answer, this isn't a failed test.
+    if (e instanceof PriceWatchError && UNASKED_KINDS.includes(e.kind)) throw createTryAgainError()
     isAnswering = false
   }
   const testedConnector = {

@@ -47,14 +47,16 @@ function buildErrorResponse(error: HttpError): ApiResponse {
   return buildResponse(error.status, body)
 }
 
-function convertToHttpError(error: unknown): HttpError {
+function convertToHttpError(error: unknown, method: string): HttpError {
   if (error instanceof HttpError) return error
   if (error instanceof WriteConflictError) {
     return createConflictError('edit_conflict', 'This changed while you were working on it. Reload and try again.')
   }
   // Log what failed, never the request, and send the client nothing about it.
   console.error('Unhandled error', error instanceof Error ? error.stack : 'unknown')
-  return new HttpError(500, 'internal', 'Something went wrong.')
+  const message =
+    method === 'GET' ? "This couldn't be loaded. Nothing was changed. Try again." : 'Something went wrong.'
+  return new HttpError(500, 'internal', message)
 }
 
 // The user comes only from the verified token claims. A request without one never reaches a handler.
@@ -71,8 +73,8 @@ function readBody(event: ApiEvent): string | undefined {
 
 export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiResponse> {
   return async (event) => {
+    const { method } = event.requestContext.http
     try {
-      const { method } = event.requestContext.http
       const { handler, pattern, params, isAdminOnly } = findRoute(method, event.rawPath)
       const userId = readUserId(event)
       if (isAdminOnly && !isAdmin(event.requestContext.authorizer?.jwt?.claims?.['cognito:groups'])) {
@@ -89,7 +91,7 @@ export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiRespo
       warnIfLarge(response, `${method} ${pattern}`)
       return response
     } catch (e) {
-      return buildErrorResponse(convertToHttpError(e))
+      return buildErrorResponse(convertToHttpError(e, method))
     }
   }
 }
