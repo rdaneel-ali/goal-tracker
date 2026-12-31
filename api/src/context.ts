@@ -1,5 +1,6 @@
 import type { Bucket, Goal, IsoTimestamp } from '@goal-tracker/shared/types'
 import { createNotFoundError } from './errors.ts'
+import type { PriceWatchDeps } from './price-watch-client.ts'
 import type { Repository } from './repository.ts'
 
 // The side effects the handlers need, injected so tests can control them.
@@ -7,6 +8,7 @@ export interface Deps {
   repo: Repository
   clock: () => Date
   newId: () => string
+  priceWatch: PriceWatchDeps
 }
 
 export interface RequestContext {

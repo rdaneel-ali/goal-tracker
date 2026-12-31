@@ -73,7 +73,7 @@ test('parseBestResponse returns null for anything that is not a best response', 
 test('parseBestResponse returns null when a top-level field is missing or wrong', () => {
   const sample = sampleJson as Record<string, unknown>
   const badFields: Record<string, unknown[]> = {
-    watch_id: [undefined, '', 1],
+    watch_id: [undefined, '', 1, '..', 'mac.mini', 'a/b', 'a'.repeat(101)],
     name: [undefined, 1],
     target_price: [undefined, 0, -1, 1.5, '149900', MAX + 1],
     checked_at: [undefined, '2026-11-14', '2026-11-14T14:00:00', '2026-11-14T14:00:00+02:00', 'not a date'],

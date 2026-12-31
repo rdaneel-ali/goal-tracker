@@ -1,6 +1,7 @@
 import type { ApiError } from '@goal-tracker/shared/api'
+import { isAdmin } from './admin.ts'
 import type { Deps } from './context.ts'
-import { createConflictError, HttpError } from './errors.ts'
+import { createConflictError, createForbiddenError, HttpError } from './errors.ts'
 import { findRoute } from './router.ts'
 import { WriteConflictError } from './store.ts'
 
@@ -62,10 +63,14 @@ function readBody(event: ApiEvent): string | undefined {
 export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiResponse> {
   return async (event) => {
     try {
-      const { handler, params } = findRoute(event.requestContext.http.method, event.rawPath)
+      const { handler, params, isAdminOnly } = findRoute(event.requestContext.http.method, event.rawPath)
+      const userId = readUserId(event)
+      if (isAdminOnly && !isAdmin(event.requestContext.authorizer?.jwt?.claims?.['cognito:groups'])) {
+        throw createForbiddenError()
+      }
       const result = await handler({
         deps,
-        userId: readUserId(event),
+        userId,
         now: deps.clock().toISOString(),
         params,
         body: readBody(event),

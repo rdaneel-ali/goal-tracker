@@ -1,13 +1,16 @@
-import type { Bucket, Entry, Goal, Settings } from '@goal-tracker/shared/types'
+import type { PriceCacheItem } from '@goal-tracker/shared/price-watch'
+import type { Bucket, Connector, Entry, Goal, Settings } from '@goal-tracker/shared/types'
 import type { Key, Store, WriteOperation } from './store.ts'
 import { assertUpdatedLater } from './update-time.ts'
 
-// Item layout (see the spec's DynamoDB table). Every key starts with the caller's user ID, so a
-// lookup can only ever reach that user's own records.
+// Item layout (see the spec's DynamoDB table). Apart from the app-wide connector, every key starts with the
+// caller's user ID, so a lookup can only ever reach that user's own records.
 const SETTINGS_SK = 'SETTINGS'
 const BUCKET_PREFIX = 'BUCKET#'
 const GOAL_PREFIX = 'GOAL#'
 const ENTRY_PREFIX = 'ENTRY#'
+const PRICE_PREFIX = 'PRICE#'
+const CONNECTOR_KEY: Key = { pk: 'CONFIG', sk: 'CONNECTOR#price_watch' }
 
 function buildUserPk(userId: string): string {
   return `USER#${userId}`
@@ -78,6 +81,28 @@ export function replaceEntry(previous: Entry, next: Entry): WriteOperation {
   return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
+function buildPriceKey(userId: string, watchId: string): Key {
+  return { pk: buildUserPk(userId), sk: `${PRICE_PREFIX}${watchId}` }
+}
+
+export function insertConnector(connector: Connector): WriteOperation {
+  return { type: 'put', key: CONNECTOR_KEY, item: { ...connector }, condition: { type: 'not_exists' } }
+}
+
+export function replaceConnector(previous: Connector, next: Connector): WriteOperation {
+  assertUpdatedLater(previous, next)
+  const condition = { type: 'unchanged', updatedAt: previous.updated_at } as const
+  return { type: 'put', key: CONNECTOR_KEY, item: { ...next }, condition }
+}
+
+export function putPrice(userId: string, price: PriceCacheItem): WriteOperation {
+  return { type: 'put', key: buildPriceKey(userId, price.watch_id), item: { ...price } }
+}
+
+export function removePrice(userId: string, watchId: string): WriteOperation {
+  return { type: 'delete', key: buildPriceKey(userId, watchId) }
+}
+
 // Typed reads over the store. The casts are safe because only this API writes these items, always from
 // the shared types, under keys that name the item kind.
 export class Repository {
@@ -122,6 +147,14 @@ export class Repository {
 
   async listAllEntries(userId: string): Promise<Entry[]> {
     return (await this.store.query(buildUserPk(userId), ENTRY_PREFIX)) as unknown as Entry[]
+  }
+
+  async getConnector(): Promise<Connector | null> {
+    return (await this.store.get(CONNECTOR_KEY)) as Connector | null
+  }
+
+  async getPrice(userId: string, watchId: string): Promise<PriceCacheItem | null> {
+    return (await this.store.get(buildPriceKey(userId, watchId))) as PriceCacheItem | null
   }
 
   async commit(operations: readonly WriteOperation[]): Promise<void> {

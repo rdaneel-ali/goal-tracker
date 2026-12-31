@@ -10,6 +10,8 @@ import {
   parsePatchObject,
   parsePositiveCents,
   parseText,
+  parseUrl,
+  parseWatchId,
   readClearable,
   readOptional,
   readRequired,
@@ -19,33 +21,10 @@ import type { FieldParser } from '../parsing.ts'
 const UPDATE_GOAL_FIELDS = ['name', 'target_amount', 'target_date', 'linked_item']
 const CREATE_GOAL_FIELDS = [...UPDATE_GOAL_FIELDS, 'bucket_id']
 const LINKED_ITEM_FIELDS = ['label', 'url', 'price_watch_id']
-const MAX_URL_LENGTH = 2048
-const WATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/
 const parseName = parseText(MAX_NAME_LENGTH)
 
 // Returns the URL as new URL reads it, so a browser can't take "https:example.com" for a relative link.
-const parseWebUrl: FieldParser<string> = (value, label) => {
-  const text = parseText(MAX_URL_LENGTH)(value, label)
-  const url = URL.canParse(text) ? new URL(text) : null
-  if (url === null || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-    throw createInvalidInputError(`${label} must be an http or https URL`)
-  }
-  if (url.username !== '' || url.password !== '') {
-    throw createInvalidInputError(`${label} must not contain a username or password`)
-  }
-  // Encoding can make the stored URL longer than the one sent.
-  if (url.href.length > MAX_URL_LENGTH) {
-    throw createInvalidInputError(`${label} must be at most ${MAX_URL_LENGTH} characters`)
-  }
-  return url.href
-}
-
-const parseWatchId: FieldParser<string> = (value, label) => {
-  if (typeof value !== 'string' || !WATCH_ID_PATTERN.test(value)) {
-    throw createInvalidInputError(`${label} must be 1 to 100 letters, digits, _ or -`)
-  }
-  return value
-}
+const parseWebUrl: FieldParser<string> = (value, label) => parseUrl(value, label, ['http:', 'https:']).href
 
 const parseLinkedItem: FieldParser<LinkedItem> = (value, label) => {
   const raw = parseKnownObject(value, LINKED_ITEM_FIELDS, label)

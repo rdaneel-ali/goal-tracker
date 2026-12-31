@@ -3,12 +3,14 @@ import { createServer } from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import { createHandler } from './app.ts'
 import type { ApiEvent } from './app.ts'
+import { createDevPriceWatch } from './dev-price-watch.ts'
 import { seedDevData } from './dev-seed.ts'
 import type { ApiCall } from './dev-seed.ts'
 import { MemoryStore } from './memory-store.ts'
 import { Repository } from './repository.ts'
 
-// Local development only: an in-memory store, a stubbed sign-in and sample data. Never bundled for Lambda.
+// Local development only: an in-memory store, a stubbed admin sign-in, a stand-in
+// Price Watch and sample data. Never bundled for Lambda.
 const LOCAL_USER = 'local-user'
 // A blank PORT counts as unset.
 const port = Number(process.env['PORT'] || 3001)
@@ -20,14 +22,12 @@ const handleEvent = createHandler({
   repo: new Repository(new MemoryStore()),
   clock: () => seedMoment ?? new Date(),
   newId: () => randomUUID(),
+  priceWatch: createDevPriceWatch(),
 })
 
 function buildEvent(method: string, path: string, body: string | undefined): ApiEvent {
-  return {
-    rawPath: path,
-    body,
-    requestContext: { http: { method }, authorizer: { jwt: { claims: { sub: LOCAL_USER } } } },
-  }
+  const claims = { sub: LOCAL_USER, 'cognito:groups': ['admin'] }
+  return { rawPath: path, body, requestContext: { http: { method }, authorizer: { jwt: { claims } } } }
 }
 
 async function readRequestBody(request: IncomingMessage): Promise<string | undefined> {

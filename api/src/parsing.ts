@@ -1,11 +1,13 @@
 import { isIsoDate } from '@goal-tracker/shared/dates'
 import { isCents } from '@goal-tracker/shared/money'
+import { isWatchId } from '@goal-tracker/shared/price-watch'
 import type { Cents, IsoDate } from '@goal-tracker/shared/types'
 import { createInvalidInputError } from './errors.ts'
 
 // $100 million. Keeps a bucket's running balance far inside the safe integer range.
 export const MAX_CENTS: Cents = 10_000_000_000
 export const MAX_NAME_LENGTH = 100
+const MAX_URL_LENGTH = 2048
 export const MAX_NOTE_LENGTH = 1000
 const MIN_DATE: IsoDate = '2000-01-01'
 const MAX_DATE: IsoDate = '2199-12-31'
@@ -94,6 +96,29 @@ export const parsePositiveCents: FieldParser<Cents> = (value, label) => {
 export const parseDate: FieldParser<IsoDate> = (value, label) => {
   if (!isIsoDate(value) || value < MIN_DATE || value > MAX_DATE) {
     throw createInvalidInputError(`${label} must be a date as YYYY-MM-DD from ${MIN_DATE} to ${MAX_DATE}`)
+  }
+  return value
+}
+
+// A URL to store as `href`. The length is checked again there, because encoding can make it longer.
+export function parseUrl(value: unknown, label: string, protocols: readonly string[]): URL {
+  const text = parseText(MAX_URL_LENGTH)(value, label)
+  const url = URL.canParse(text) ? new URL(text) : null
+  if (url === null || !protocols.includes(url.protocol)) {
+    throw createInvalidInputError(`${label} must be a URL starting with ${protocols.join(' or ')}`)
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw createInvalidInputError(`${label} must not contain a username or password`)
+  }
+  if (url.href.length > MAX_URL_LENGTH) {
+    throw createInvalidInputError(`${label} must be at most ${MAX_URL_LENGTH} characters`)
+  }
+  return url
+}
+
+export const parseWatchId: FieldParser<string> = (value, label) => {
+  if (typeof value !== 'string' || !isWatchId(value)) {
+    throw createInvalidInputError(`${label} must be 1 to 100 letters, digits, _ or -`)
   }
   return value
 }

@@ -5,6 +5,7 @@ import type { ApiEvent, ApiResponse } from '../src/app.ts'
 import { MemoryStore } from '../src/memory-store.ts'
 import { Repository } from '../src/repository.ts'
 import type { Key, StoredItem, WriteOperation } from '../src/store.ts'
+import { createFakePriceWatch } from './price-watch-fake.ts'
 
 export const USER = 'user-a'
 export const OTHER_USER = 'user-b'
@@ -56,29 +57,43 @@ export function makeId(sequence: number): string {
   return `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`
 }
 
-export function makeEvent(method: string, path: string, body?: string, userId = USER): ApiEvent {
-  return {
-    rawPath: path,
-    body,
-    requestContext: { http: { method }, authorizer: { jwt: { claims: { sub: userId } } } },
-  }
+export function makeEvent(
+  method: string,
+  path: string,
+  body?: string,
+  userId = USER,
+  groups?: string | string[],
+): ApiEvent {
+  const claims = { sub: userId, 'cognito:groups': groups }
+  return { rawPath: path, body, requestContext: { http: { method }, authorizer: { jwt: { claims } } } }
 }
 
-export function createTestApp(store = new RacingStore()) {
+export function createTestApp(store = new RacingStore(), priceWatch = createFakePriceWatch()) {
   let currentTime = START_TIME
   let idCount = 0
   const handleEvent: (event: ApiEvent) => Promise<ApiResponse> = createHandler({
     repo: new Repository(store),
     clock: () => new Date(currentTime),
     newId: () => makeId(++idCount),
+    priceWatch: priceWatch.deps,
   })
 
   // The caller names the body type it expects, as the web app would.
-  async function call<T>(method: string, path: string, body?: unknown, userId = USER): Promise<CallResult<T>> {
+  async function call<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    userId = USER,
+    groups?: string,
+  ): Promise<CallResult<T>> {
     const text = typeof body === 'string' || body === undefined ? body : JSON.stringify(body)
-    const response = await handleEvent(makeEvent(method, path, text, userId))
+    const response = await handleEvent(makeEvent(method, path, text, userId, groups))
     const parsedBody = (response.body === undefined ? undefined : JSON.parse(response.body)) as T
     return { status: response.statusCode, headers: response.headers, body: parsedBody }
+  }
+
+  function callAdmin<T>(method: string, path: string, body?: unknown): Promise<CallResult<T>> {
+    return call<T>(method, path, body, USER, '[admin]')
   }
 
   async function createRecord<T>(path: string, body: unknown, userId: string): Promise<T> {
@@ -90,7 +105,9 @@ export function createTestApp(store = new RacingStore()) {
   return {
     store,
     call,
+    callAdmin,
     handleEvent,
+    priceWatch,
     setTime(time: string) {
       currentTime = time
     },

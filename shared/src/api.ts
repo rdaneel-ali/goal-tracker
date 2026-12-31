@@ -59,6 +59,7 @@ export const ERROR_CODES = [
   'goal_closed',
   'connector_exists',
   'edit_conflict', // the record changed since it was read; reload and try again
+  'price_watch_unavailable', // no good answer from Price Watch, which is not the same as no watches
   'internal',
 ] as const
 export type ErrorCode = (typeof ERROR_CODES)[number]
