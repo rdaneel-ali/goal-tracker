@@ -1,0 +1,37 @@
+import type { Bucket, IsoTimestamp } from '@goal-tracker/shared/types'
+import { createNotFoundError } from './errors.ts'
+import type { Repository } from './repository.ts'
+
+// The side effects the handlers need, injected so tests can control them.
+export interface Deps {
+  repo: Repository
+  clock: () => Date
+  newId: () => string
+}
+
+export interface RequestContext {
+  deps: Deps
+  userId: string
+  now: IsoTimestamp
+  params: Readonly<Record<string, string>>
+  body: string | undefined
+}
+
+export interface HandlerResult {
+  status: number
+  body?: unknown
+}
+
+export type RouteHandler = (ctx: RequestContext) => Promise<HandlerResult>
+
+export function readParam(ctx: RequestContext, name: string): string {
+  const value = ctx.params[name]
+  if (value === undefined) throw new RangeError(`Route has no ${name} parameter`)
+  return value
+}
+
+export async function requireBucket(ctx: RequestContext, bucketId: string): Promise<Bucket> {
+  const bucket = await ctx.deps.repo.getBucket(ctx.userId, bucketId)
+  if (bucket === null) throw createNotFoundError('Bucket not found.')
+  return bucket
+}
