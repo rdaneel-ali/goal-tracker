@@ -26,6 +26,11 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
+      - run: npm run build -w api
+      # The bundle has to load too, as it will on Lambda.
+      - run: node -e "import('./api/dist/index.mjs')"
+        env:
+          TABLE_NAME: ci
 
   secret-scan:
     runs-on: ubuntu-latest

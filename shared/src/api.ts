@@ -57,6 +57,7 @@ export const ERROR_CODES = [
   'goal_not_planned',
   'goal_closed',
   'connector_exists',
+  'edit_conflict', // the record changed since it was read; reload and try again
   'internal',
 ] as const
 export type ErrorCode = (typeof ERROR_CODES)[number]
@@ -88,7 +89,8 @@ export interface ConnectGoalRequest {
   bucket_id: string
 }
 
-export type CreateEntryRequest = Pick<Entry, 'bucket_id' | 'type' | 'amount' | 'date' | 'note'>
+// The bucket comes from the path: /api/buckets/:bucket_id/entries
+export type CreateEntryRequest = Pick<Entry, 'type' | 'amount' | 'date' | 'note'>
 
 export interface UpdateEntryRequest {
   type?: Entry['type']

@@ -1,0 +1,92 @@
+import { isIsoDate } from '@goal-tracker/shared/dates'
+import { isCents } from '@goal-tracker/shared/money'
+import type { Cents, IsoDate } from '@goal-tracker/shared/types'
+import { createInvalidInputError } from './errors.ts'
+
+// $100 million. Keeps a bucket's running balance far inside the safe integer range.
+export const MAX_CENTS: Cents = 10_000_000_000
+export const MAX_NAME_LENGTH = 100
+export const MAX_NOTE_LENGTH = 1000
+const MIN_DATE: IsoDate = '2000-01-01'
+const MAX_DATE: IsoDate = '2199-12-31'
+const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export type RawObject = Record<string, unknown>
+export type FieldParser<T> = (value: unknown, label: string) => T
+
+function isRawObject(value: unknown): value is RawObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// Parses a request body and refuses any field the endpoint doesn't know, so a typo never passes silently.
+export function parseJsonObject(text: string | undefined, allowedKeys: readonly string[]): RawObject {
+  if (text === undefined || text.trim() === '') throw createInvalidInputError('Request body is required')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw createInvalidInputError('Request body must be valid JSON')
+  }
+  if (!isRawObject(parsed)) throw createInvalidInputError('Request body must be a JSON object')
+  const unknownKey = Object.keys(parsed).find((key) => !allowedKeys.includes(key))
+  if (unknownKey !== undefined) throw createInvalidInputError(`Unknown field: ${unknownKey}`)
+  return parsed
+}
+
+export function parsePatchObject(text: string | undefined, allowedKeys: readonly string[]): RawObject {
+  const raw = parseJsonObject(text, allowedKeys)
+  if (Object.keys(raw).length === 0) throw createInvalidInputError('Request body must include at least one field')
+  return raw
+}
+
+export function readRequired<T>(raw: RawObject, key: string, parse: FieldParser<T>): T {
+  if (!Object.hasOwn(raw, key)) throw createInvalidInputError(`${key} is required`)
+  return parse(raw[key], key)
+}
+
+// Returns an object to spread, so an omitted field stays out of the request instead of being set to undefined.
+export function readOptional<K extends string, T>(raw: RawObject, key: K, parse: FieldParser<T>) {
+  return (Object.hasOwn(raw, key) ? { [key]: parse(raw[key], key) } : {}) as Partial<Record<K, T>>
+}
+
+// For PATCH bodies: like readOptional, but null is kept, to clear the field.
+export function readClearable<K extends string, T>(raw: RawObject, key: K, parse: FieldParser<T>) {
+  return readOptional(raw, key, (value, label) => (value === null ? null : parse(value, label)))
+}
+
+export const parseId: FieldParser<string> = (value, label) => {
+  if (typeof value !== 'string' || !ID_PATTERN.test(value)) throw createInvalidInputError(`${label} is not a valid ID`)
+  return value
+}
+
+export function parseText(maxLength: number): FieldParser<string> {
+  return (value, label) => {
+    if (typeof value !== 'string') throw createInvalidInputError(`${label} must be a string`)
+    const text = value.trim()
+    if (text === '') throw createInvalidInputError(`${label} must not be empty`)
+    if (text.length > maxLength) throw createInvalidInputError(`${label} must be at most ${maxLength} characters`)
+    return text
+  }
+}
+
+export function parseOneOf<T extends string>(options: readonly T[]): FieldParser<T> {
+  return (value, label) => {
+    const match = options.find((option) => option === value)
+    if (match === undefined) throw createInvalidInputError(`${label} must be one of: ${options.join(', ')}`)
+    return match
+  }
+}
+
+export const parsePositiveCents: FieldParser<Cents> = (value, label) => {
+  if (!isCents(value) || value < 1 || value > MAX_CENTS) {
+    throw createInvalidInputError(`${label} must be a whole number of cents from 1 to ${MAX_CENTS}`)
+  }
+  return value
+}
+
+export const parseDate: FieldParser<IsoDate> = (value, label) => {
+  if (!isIsoDate(value) || value < MIN_DATE || value > MAX_DATE) {
+    throw createInvalidInputError(`${label} must be a date as YYYY-MM-DD from ${MIN_DATE} to ${MAX_DATE}`)
+  }
+  return value
+}
