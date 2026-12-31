@@ -25,8 +25,14 @@ function buildGoalKey(userId: string, goalId: string): Key {
   return { pk: buildUserPk(userId), sk: `${GOAL_PREFIX}${goalId}` }
 }
 
-function buildEntryKey(entry: Entry): Key {
-  return { pk: buildUserPk(entry.user_id), sk: `${ENTRY_PREFIX}${entry.bucket_id}#${entry.date}#${entry.entry_id}` }
+// Only fields that never change. With the date in the key, a date edit would move the item, and a list read
+// in several pages could then return it twice or not at all.
+function buildEntryKey(userId: string, bucketId: string, entryId: string): Key {
+  return { pk: buildUserPk(userId), sk: `${ENTRY_PREFIX}${bucketId}#${entryId}` }
+}
+
+function assertSameKey(previous: Key, next: Key): void {
+  if (previous.pk !== next.pk || previous.sk !== next.sk) throw new RangeError('A replaced record must keep its IDs')
 }
 
 export function insertBucket(bucket: Bucket): WriteOperation {
@@ -39,23 +45,25 @@ export function insertBucket(bucket: Bucket): WriteOperation {
 export function replaceBucket(previous: Bucket, next: Bucket): WriteOperation {
   assertUpdatedLater(previous, next)
   const key = buildBucketKey(previous.user_id, previous.bucket_id)
+  assertSameKey(key, buildBucketKey(next.user_id, next.bucket_id))
   return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
 export function insertEntry(entry: Entry): WriteOperation {
-  return { type: 'put', key: buildEntryKey(entry), item: { ...entry }, condition: { type: 'not_exists' } }
+  const key = buildEntryKey(entry.user_id, entry.bucket_id, entry.entry_id)
+  return { type: 'put', key, item: { ...entry }, condition: { type: 'not_exists' } }
 }
 
 export function removeEntry(entry: Entry): WriteOperation {
-  return { type: 'delete', key: buildEntryKey(entry), condition: { type: 'unchanged', updatedAt: entry.updated_at } }
+  const key = buildEntryKey(entry.user_id, entry.bucket_id, entry.entry_id)
+  return { type: 'delete', key, condition: { type: 'unchanged', updatedAt: entry.updated_at } }
 }
 
-// The date is part of the sort key, so changing it moves the item.
-export function replaceEntry(previous: Entry, next: Entry): WriteOperation[] {
+export function replaceEntry(previous: Entry, next: Entry): WriteOperation {
   assertUpdatedLater(previous, next)
-  if (previous.date !== next.date) return [removeEntry(previous), insertEntry(next)]
-  const condition = { type: 'unchanged', updatedAt: previous.updated_at } as const
-  return [{ type: 'put', key: buildEntryKey(previous), item: { ...next }, condition }]
+  const key = buildEntryKey(previous.user_id, previous.bucket_id, previous.entry_id)
+  assertSameKey(key, buildEntryKey(next.user_id, next.bucket_id, next.entry_id))
+  return { type: 'put', key, item: { ...next }, condition: { type: 'unchanged', updatedAt: previous.updated_at } }
 }
 
 // Typed reads over the store. The casts are safe because only this API writes these items, always from
@@ -91,7 +99,11 @@ export class Repository {
     return (await this.store.get(buildGoalKey(userId, goalId))) as Goal | null
   }
 
-  // One bucket's entries, in date order.
+  async getEntry(userId: string, bucketId: string, entryId: string): Promise<Entry | null> {
+    return (await this.store.get(buildEntryKey(userId, bucketId, entryId))) as Entry | null
+  }
+
+  // One bucket's entries, in no useful order.
   async listBucketEntries(userId: string, bucketId: string): Promise<Entry[]> {
     return (await this.store.query(buildUserPk(userId), `${ENTRY_PREFIX}${bucketId}#`)) as unknown as Entry[]
   }

@@ -9,18 +9,16 @@ import type { WriteOperation } from '../store.ts'
 import { findUpdateTime } from '../update-time.ts'
 
 async function requireEntry(ctx: RequestContext, bucketId: string): Promise<Entry> {
-  const entryId = readParam(ctx, 'entry_id')
-  const entries = await ctx.deps.repo.listBucketEntries(ctx.userId, bucketId)
-  const entry = entries.find((candidate) => candidate.entry_id === entryId)
-  if (entry === undefined) throw createNotFoundError('Entry not found.')
+  const entry = await ctx.deps.repo.getEntry(ctx.userId, bucketId, readParam(ctx, 'entry_id'))
+  if (entry === null) throw createNotFoundError('Entry not found.')
   return entry
 }
 
 // Every entry write also updates the bucket. Connecting or closing a goal records the bucket's balance, and
 // this makes it fail if an entry changed after the balance was read.
-async function commitWithBucket(ctx: RequestContext, bucket: Bucket, operations: WriteOperation[]): Promise<void> {
+async function commitWithBucket(ctx: RequestContext, bucket: Bucket, operation: WriteOperation): Promise<void> {
   const updatedBucket = { ...bucket, updated_at: findUpdateTime(ctx.now, bucket) }
-  await ctx.deps.repo.commit([replaceBucket(bucket, updatedBucket), ...operations])
+  await ctx.deps.repo.commit([replaceBucket(bucket, updatedBucket), operation])
 }
 
 export const createEntry: RouteHandler = async (ctx) => {
@@ -34,7 +32,7 @@ export const createEntry: RouteHandler = async (ctx) => {
     created_at: ctx.now,
     updated_at: ctx.now,
   }
-  await commitWithBucket(ctx, bucket, [insertEntry(entry)])
+  await commitWithBucket(ctx, bucket, insertEntry(entry))
   return { status: 201, body: entry }
 }
 
@@ -50,6 +48,6 @@ export const updateEntry: RouteHandler = async (ctx) => {
 export const deleteEntry: RouteHandler = async (ctx) => {
   const bucket = await requireBucket(ctx, readParam(ctx, 'bucket_id'))
   const entry = await requireEntry(ctx, bucket.bucket_id)
-  await commitWithBucket(ctx, bucket, [removeEntry(entry)])
+  await commitWithBucket(ctx, bucket, removeEntry(entry))
   return { status: 204 }
 }

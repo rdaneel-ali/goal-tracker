@@ -81,7 +81,7 @@ test('editing an entry leaves omitted fields and clears the note with null', asy
   assert.equal((await app.call<BucketDetail>('GET', `/api/buckets/${bucketId}`)).body.balance, -700)
 })
 
-test('changing the date moves the entry and leaves no copy behind', async () => {
+test('changing the date keeps one copy of the entry and the same balance', async () => {
   const app = createTestApp()
   const { bucket_id: bucketId } = await app.addBucket()
   const entry = await app.addEntry(bucketId)
