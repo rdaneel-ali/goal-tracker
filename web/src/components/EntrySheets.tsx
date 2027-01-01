@@ -19,7 +19,7 @@ interface NewEntryFormProps {
 
 function NewEntryForm({ bucket, balance, type, onSaved }: NewEntryFormProps) {
   const { timezone } = useSettings()
-  const { draft, create, startOver } = useDraft<EntryText>(`entry:${bucket.bucket_id}`, {
+  const { draft, create, startOver, canStartOver } = useDraft<EntryText>(`entry:${bucket.bucket_id}`, {
     type,
     amountText: '',
     date: findTodayInTimezone(timezone),
@@ -35,7 +35,7 @@ function NewEntryForm({ bucket, balance, type, onSaved }: NewEntryFormProps) {
 
   return (
     <>
-      <UnconfirmedNotice draft={draft} onStartOver={startOver} />
+      <UnconfirmedNotice draft={draft} canStartOver={canStartOver} onStartOver={startOver} />
       <EntryForm key={draft.id} initialValues={draft.values} balanceBefore={balance} onSubmit={createEntry} />
     </>
   )

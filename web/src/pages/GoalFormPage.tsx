@@ -103,7 +103,7 @@ const BLANK_GOAL: GoalValues = {
 }
 
 function NewGoalForm({ freeBuckets, watches }: Omit<GoalFormData, 'goal'>) {
-  const { draft, create, startOver } = useDraft('goal', BLANK_GOAL)
+  const { draft, create, startOver, canStartOver } = useDraft('goal', BLANK_GOAL)
 
   async function createGoal(fields: GoalFields, values: GoalValues): Promise<string> {
     const { target_date: date, linked_item: item, ...required } = fields
@@ -121,7 +121,7 @@ function NewGoalForm({ freeBuckets, watches }: Omit<GoalFormData, 'goal'>) {
 
   return (
     <GoalFormLayout title="New goal" backLabel="All goals" backPath="/">
-      <UnconfirmedNotice draft={draft} onStartOver={startOver} />
+      <UnconfirmedNotice draft={draft} canStartOver={canStartOver} onStartOver={startOver} />
       <GoalForm
         key={draft.id}
         initialValues={draft.values}

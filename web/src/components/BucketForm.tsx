@@ -60,7 +60,7 @@ function BucketFields({ initialValues, submitLabel, onSubmit }: BucketFieldsProp
 }
 
 export function NewBucketForm({ onSaved }: { onSaved: () => Promise<void> }) {
-  const { draft, create, startOver } = useDraft<BucketValues>('bucket', { name: '', notes: '' })
+  const { draft, create, startOver, canStartOver } = useDraft<BucketValues>('bucket', { name: '', notes: '' })
 
   async function createBucket(values: BucketValues) {
     const { name, notes } = values
@@ -70,7 +70,7 @@ export function NewBucketForm({ onSaved }: { onSaved: () => Promise<void> }) {
 
   return (
     <>
-      <UnconfirmedNotice draft={draft} onStartOver={startOver} />
+      <UnconfirmedNotice draft={draft} canStartOver={canStartOver} onStartOver={startOver} />
       <BucketFields key={draft.id} initialValues={draft.values} submitLabel="Add bucket" onSubmit={createBucket} />
     </>
   )

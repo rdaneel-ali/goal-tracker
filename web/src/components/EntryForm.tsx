@@ -61,7 +61,7 @@ export function EntryForm({ initialValues, balanceBefore, onSubmit }: EntryFormP
     <form className="space-y-4" onSubmit={handleSubmit} noValidate>
       <div
         className="grid grid-cols-2 gap-1 rounded-xl bg-stone-100 p-1 dark:bg-stone-800"
-        role="radiogroup"
+        role="group"
         aria-label="Type"
       >
         {TYPE_OPTIONS.map((option) => {
@@ -70,8 +70,7 @@ export function EntryForm({ initialValues, balanceBefore, onSubmit }: EntryFormP
             <button
               key={option.type}
               type="button"
-              role="radio"
-              aria-checked={isSelected}
+              aria-pressed={isSelected}
               onClick={() => setType(option.type)}
               className={`min-h-10 rounded-lg text-sm font-semibold transition ${
                 isSelected

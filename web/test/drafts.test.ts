@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import { ApiRequestError } from '../src/lib/api.ts'
-import { forgetDraft, openDraft, sendDraft } from '../src/lib/drafts.ts'
+import { forgetDraft, isSavingOrSaved, openDraft, sendDraft, watchAttempts } from '../src/lib/drafts.ts'
 import type { DraftStorage } from '../src/lib/drafts.ts'
 
 const SCOPE = 'entry:bucket-1'
@@ -93,4 +93,67 @@ test('starting over drops the unconfirmed save', async () => {
   await sendAndFail(id, NO_ANSWER)
   forgetDraft(storage, SCOPE)
   assert.notEqual(open().id, id)
+})
+
+// A save that is still running, and the answer it gets later.
+function startSend(id: string) {
+  let succeed: () => void = () => undefined
+  let fail: (error: Error) => void = () => undefined
+  const answer = new Promise<void>((resolve, reject) => {
+    succeed = resolve
+    fail = reject
+  })
+  return { succeed, fail, sending: sendDraft(storage, SCOPE, { id, values: TYPED }, () => answer) }
+}
+
+test('a late answer to an older save leaves the newer save in place', async () => {
+  const older = startSend(open().id)
+  forgetDraft(storage, SCOPE)
+  const newerId = open().id
+  await sendAndFail(newerId, NO_ANSWER)
+  older.succeed()
+  await older.sending
+  assert.equal(open().id, newerId)
+})
+
+test('a late failure of the first try leaves an unconfirmed second try of the same save in place', async () => {
+  const { id } = open()
+  const first = startSend(id)
+  await sendAndFail(id, NO_ANSWER)
+  first.fail(NOT_SAVED)
+  await assert.rejects(first.sending, NOT_SAVED)
+  assert.deepEqual(open(), { id, values: TYPED, isUnconfirmed: true })
+})
+
+test('a late success settles a later try of the same save that got no answer', async () => {
+  const { id } = open()
+  const first = startSend(id)
+  await sendAndFail(id, NO_ANSWER)
+  first.succeed()
+  await first.sending
+  assert.equal(open().isUnconfirmed, false)
+})
+
+test('starting over is held back until every try has failed', async () => {
+  const { id } = open()
+  let changeCount = 0
+  const stopWatching = watchAttempts(() => {
+    changeCount += 1
+  })
+  assert.equal(isSavingOrSaved(id), false)
+  const first = startSend(id)
+  assert.equal(isSavingOrSaved(open().id), true)
+  await sendAndFail(id, NO_ANSWER)
+  assert.equal(isSavingOrSaved(id), true)
+  first.fail(NO_ANSWER)
+  await assert.rejects(first.sending, NO_ANSWER)
+  assert.equal(isSavingOrSaved(id), false)
+  assert.equal(changeCount, 4)
+  stopWatching()
+})
+
+test('a save that worked can no longer be started over', async () => {
+  const { id } = open()
+  await sendDraft(storage, SCOPE, { id, values: TYPED }, () => Promise.resolve())
+  assert.equal(isSavingOrSaved(id), true)
 })

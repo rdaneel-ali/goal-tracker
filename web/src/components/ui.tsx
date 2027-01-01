@@ -9,7 +9,7 @@ const BUTTON_BASE =
   'inline-flex min-h-11 items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 disabled:cursor-not-allowed disabled:opacity-50'
 
 export const buttonStyles = {
-  primary: `${BUTTON_BASE} bg-brand-600 text-white hover:bg-brand-700`,
+  primary: `${BUTTON_BASE} bg-brand-700 text-white hover:bg-brand-900`,
   secondary: `${BUTTON_BASE} border border-stone-300 bg-white text-stone-800 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100 dark:hover:bg-stone-800`,
   danger: `${BUTTON_BASE} border border-red-300 bg-white text-red-700 hover:bg-red-50 dark:border-red-900 dark:bg-stone-900 dark:text-red-400 dark:hover:bg-red-950`,
   ghost: `${BUTTON_BASE} text-stone-600 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-800`,
@@ -77,7 +77,7 @@ export function StatusBadge({ status }: { status: GoalStatusLabel }) {
 
 export function AffordBadge() {
   return (
-    <span className="inline-flex items-center rounded-full bg-brand-600 px-3 py-1 text-xs font-semibold text-white">
+    <span className="inline-flex items-center rounded-full bg-brand-700 px-3 py-1 text-xs font-semibold text-white">
       🎉 You can afford it now
     </span>
   )

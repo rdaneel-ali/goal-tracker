@@ -15,10 +15,15 @@ function buildKey(scope: string): string {
   return `goal-tracker:unconfirmed:${scope}`
 }
 
-function parseSentDraft<T extends TextFields<T>>(text: string | null, blankValues: T): Draft<T> | null {
-  if (text === null) return null
-  const draft = JSON.parse(text) as Pick<Draft<T>, 'id' | 'values'>
-  return { id: draft.id, values: { ...blankValues, ...draft.values }, isUnconfirmed: true }
+interface SentDraft {
+  id: string
+  values: object
+  attemptId: string // differs on every try
+}
+
+function readSentDraft(storage: DraftStorage, scope: string): SentDraft | null {
+  const text = storage.getItem(buildKey(scope))
+  return text === null ? null : (JSON.parse(text) as SentDraft)
 }
 
 export function createDraft<T>(values: T): Draft<T> {
@@ -27,7 +32,9 @@ export function createDraft<T>(values: T): Draft<T> {
 
 // Brings back a save that was never confirmed, so sending it again can't add a second record. Otherwise starts blank.
 export function openDraft<T extends TextFields<T>>(storage: DraftStorage, scope: string, blankValues: T): Draft<T> {
-  return parseSentDraft(storage.getItem(buildKey(scope)), blankValues) ?? createDraft(blankValues)
+  const sentDraft = readSentDraft(storage, scope)
+  if (sentDraft === null) return createDraft(blankValues)
+  return { id: sentDraft.id, values: { ...blankValues, ...sentDraft.values }, isUnconfirmed: true }
 }
 
 export function forgetDraft(storage: DraftStorage, scope: string): void {
@@ -40,22 +47,48 @@ function isStillUnconfirmed(error: unknown, wasUnconfirmed: boolean): boolean {
   return error.code !== 'already_saved' && wasUnconfirmed
 }
 
+// Tries that are running or that worked, with the ID each one sent. Kept outside the form, so a form that was left and
+// opened again still knows about them.
+const liveAttempts = new Map<string, string>()
+const attemptListeners = new Set<() => void>()
+
+function notifyAttemptListeners(): void {
+  for (const listener of attemptListeners) listener()
+}
+
+export function watchAttempts(listener: () => void): () => void {
+  attemptListeners.add(listener)
+  return () => {
+    attemptListeners.delete(listener)
+  }
+}
+
+export function isSavingOrSaved(id: string): boolean {
+  return [...liveAttempts.values()].includes(id)
+}
+
 // Remembers the draft before sending it, so it survives a closed form or a reloaded page, and forgets it once the
-// outcome is known.
+// outcome is known. A late answer to an older try never removes the draft of a different or newer unconfirmed save.
 export async function sendDraft<T>(
   storage: DraftStorage,
   scope: string,
   { id, values }: Pick<Draft<T>, 'id' | 'values'>,
   send: (id: string) => Promise<unknown>,
 ): Promise<void> {
-  const key = buildKey(scope)
-  const wasUnconfirmed = storage.getItem(key) !== null
-  storage.setItem(key, JSON.stringify({ id, values }))
+  const wasUnconfirmed = readSentDraft(storage, scope) !== null
+  const attemptId = crypto.randomUUID()
+  storage.setItem(buildKey(scope), JSON.stringify({ id, values, attemptId }))
+  liveAttempts.set(attemptId, id)
+  notifyAttemptListeners()
   try {
     await send(id)
   } catch (error) {
-    if (!isStillUnconfirmed(error, wasUnconfirmed)) forgetDraft(storage, scope)
+    const isLatestAttempt = readSentDraft(storage, scope)?.attemptId === attemptId
+    if (isLatestAttempt && !isStillUnconfirmed(error, wasUnconfirmed)) forgetDraft(storage, scope)
+    liveAttempts.delete(attemptId)
+    notifyAttemptListeners()
     throw error
   }
-  forgetDraft(storage, scope)
+  // The record exists now, so this settles every try that used its ID.
+  if (readSentDraft(storage, scope)?.id === id) forgetDraft(storage, scope)
 }
