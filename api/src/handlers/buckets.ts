@@ -8,6 +8,7 @@ import { insertBucket, replaceBucket } from '../repository.ts'
 import { parseCreateBucket, parseUpdateBucket } from '../requests/buckets.ts'
 import { sortEntriesNewestFirst, sortOldestFirst } from '../sorting.ts'
 import { findUpdateTime } from '../update-time.ts'
+import { assertSameDetails, needsWrite } from '../versions.ts'
 
 function buildBucketView(bucket: Bucket, entries: readonly Entry[], activeGoal: Goal | null): BucketView {
   if ((bucket.active_goal_id ?? null) !== (activeGoal?.goal_id ?? null)) {
@@ -51,21 +52,29 @@ export const getBucket: RouteHandler = async (ctx) => {
 
 export const createBucket: RouteHandler = async (ctx) => {
   const request = parseCreateBucket(ctx.body)
+  const saved = await ctx.deps.repo.getBucket(ctx.userId, request.bucket_id)
+  if (saved !== null) {
+    assertSameDetails(saved, request, ['name', 'notes'])
+    const { bucket, balance, active_goal } = await loadBucketDetail(ctx, saved)
+    return { status: 200, body: { bucket, balance, active_goal } satisfies BucketView }
+  }
   const bucket: Bucket = {
     ...request,
-    bucket_id: ctx.deps.newId(),
     user_id: ctx.userId,
     created_at: ctx.now,
     updated_at: ctx.now,
   }
-  await ctx.deps.repo.commit([insertBucket(bucket)])
+  await ctx.save([insertBucket(bucket)])
   return { status: 201, body: buildBucketView(bucket, [], null) }
 }
 
 export const updateBucket: RouteHandler = async (ctx) => {
-  const changes = parseUpdateBucket(ctx.body)
+  const { expected_updated_at: expectedUpdatedAt, ...changes } = parseUpdateBucket(ctx.body)
   const bucket = await requireBucket(ctx, readParam(ctx, 'bucket_id'))
+  if (!needsWrite(bucket, expectedUpdatedAt, changes)) {
+    return { status: 200, body: await loadBucketDetail(ctx, bucket) }
+  }
   const updatedBucket = applyChanges(bucket, { ...changes, updated_at: findUpdateTime(ctx.now, bucket) })
-  await ctx.deps.repo.commit([replaceBucket(bucket, updatedBucket)])
+  await ctx.save([replaceBucket(bucket, updatedBucket)])
   return { status: 200, body: await loadBucketDetail(ctx, updatedBucket) }
 }

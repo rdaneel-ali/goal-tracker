@@ -11,6 +11,7 @@ import {
   parseUrl,
   readOptional,
   readRequired,
+  readVersion,
 } from '../parsing.ts'
 import type { FieldParser } from '../parsing.ts'
 
@@ -50,6 +51,7 @@ export function parseCreateConnector(text: string | undefined): CreateConnectorR
 export function parseUpdateConnector(text: string | undefined): UpdateConnectorRequest {
   const raw = parsePatchObject(text, UPDATE_FIELDS)
   return {
+    ...readVersion(raw),
     ...readOptional(raw, 'name', parseName),
     ...readOptional(raw, 'base_url', parseBaseUrl),
     ...readOptional(raw, 'key_parameter', parseKeyParameter),

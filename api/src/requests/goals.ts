@@ -1,4 +1,5 @@
 import type {
+  CancelGoalRequest,
   CompleteGoalRequest,
   ConnectGoalRequest,
   CreateGoalRequest,
@@ -21,11 +22,13 @@ import {
   readClearable,
   readOptional,
   readRequired,
+  readVersion,
+  VERSION_FIELD,
 } from '../parsing.ts'
 import type { FieldParser } from '../parsing.ts'
 
 const UPDATE_GOAL_FIELDS = ['name', 'target_amount', 'target_date', 'linked_item']
-const CREATE_GOAL_FIELDS = [...UPDATE_GOAL_FIELDS, 'bucket_id']
+const CREATE_GOAL_FIELDS = ['goal_id', ...UPDATE_GOAL_FIELDS, 'bucket_id']
 const LINKED_ITEM_FIELDS = ['label', 'url', 'price_watch_id']
 const parseName = parseText(MAX_NAME_LENGTH)
 
@@ -47,6 +50,7 @@ const parseLinkedItem: FieldParser<LinkedItem> = (value, label) => {
 export function parseCreateGoal(text: string | undefined): CreateGoalRequest {
   const raw = parseJsonObject(text, CREATE_GOAL_FIELDS)
   return {
+    goal_id: readRequired(raw, 'goal_id', parseId),
     name: readRequired(raw, 'name', parseName),
     target_amount: readRequired(raw, 'target_amount', parsePositiveCents),
     ...readOptional(raw, 'target_date', parseDate),
@@ -58,6 +62,7 @@ export function parseCreateGoal(text: string | undefined): CreateGoalRequest {
 export function parseUpdateGoal(text: string | undefined): UpdateGoalRequest {
   const raw = parsePatchObject(text, UPDATE_GOAL_FIELDS)
   return {
+    ...readVersion(raw),
     ...readOptional(raw, 'name', parseName),
     ...readOptional(raw, 'target_amount', parsePositiveCents),
     ...readClearable(raw, 'target_date', parseDate),
@@ -66,11 +71,15 @@ export function parseUpdateGoal(text: string | undefined): UpdateGoalRequest {
 }
 
 export function parseConnectGoal(text: string | undefined): ConnectGoalRequest {
-  const raw = parseJsonObject(text, ['bucket_id'])
-  return { bucket_id: readRequired(raw, 'bucket_id', parseId) }
+  const raw = parseJsonObject(text, [VERSION_FIELD, 'bucket_id'])
+  return { ...readVersion(raw), bucket_id: readRequired(raw, 'bucket_id', parseId) }
 }
 
 export function parseCompleteGoal(text: string | undefined): CompleteGoalRequest {
-  if (text === undefined || text.trim() === '') return {}
-  return readOptional(parseJsonObject(text, ['allow_unknown_price']), 'allow_unknown_price', parseBoolean)
+  const raw = parseJsonObject(text, [VERSION_FIELD, 'allow_unknown_price'])
+  return { ...readVersion(raw), ...readOptional(raw, 'allow_unknown_price', parseBoolean) }
+}
+
+export function parseCancelGoal(text: string | undefined): CancelGoalRequest {
+  return readVersion(parseJsonObject(text, [VERSION_FIELD]))
 }

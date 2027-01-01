@@ -1,7 +1,7 @@
 import { TransactionCanceledException } from '@aws-sdk/client-dynamodb'
 import { GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
-import { WriteConflictError } from './store.ts'
+import { NotSavedError, WriteConflictError } from './store.ts'
 import type { Condition, Key, Store, StoredItem, WriteOperation } from './store.ts'
 
 const CONFLICT_CODES: readonly (string | undefined)[] = ['ConditionalCheckFailed', 'TransactionConflict']
@@ -38,9 +38,10 @@ function buildTransactItem(operation: WriteOperation, tableName: string) {
   return { Put: { ...target, Item: { ...operation.item, ...buildDynamoKey(key) } } }
 }
 
-function isWriteConflict(error: unknown): boolean {
-  if (!(error instanceof TransactionCanceledException)) return false
-  return error.CancellationReasons?.some((reason) => CONFLICT_CODES.includes(reason.Code)) ?? false
+function convertCancellation(error: TransactionCanceledException): NotSavedError {
+  const codes = error.CancellationReasons?.map((reason) => reason.Code) ?? []
+  if (codes.some((code) => CONFLICT_CODES.includes(code))) return new WriteConflictError()
+  return new NotSavedError(`Transaction cancelled: ${codes.join(', ')}`)
 }
 
 export class DynamoStore implements Store {
@@ -83,7 +84,7 @@ export class DynamoStore implements Store {
     try {
       await this.client.send(new TransactWriteCommand({ TransactItems: transactItems }))
     } catch (e) {
-      if (isWriteConflict(e)) throw new WriteConflictError()
+      if (e instanceof TransactionCanceledException) throw convertCancellation(e)
       throw e
     }
   }

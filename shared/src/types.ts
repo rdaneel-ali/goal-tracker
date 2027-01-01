@@ -69,6 +69,7 @@ export interface Settings {
   user_id: string
   timezone: string
   currency: Currency
+  updated_at?: IsoTimestamp // absent until first saved
 }
 
 export interface Connector {

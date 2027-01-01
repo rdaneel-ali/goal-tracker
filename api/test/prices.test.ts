@@ -48,10 +48,12 @@ async function createPriceApp(connector: Connector | null = CONNECTOR) {
   }
   const repo = new Repository(app.store)
   const buildContext = (now = FRESH_TIME): RequestContext => ({
-    deps: { repo, clock: () => new Date(now), newId: () => makeId(9), priceWatch: app.priceWatch.deps },
+    deps: { repo, clock: () => new Date(now), priceWatch: app.priceWatch.deps },
     userId: USER,
     now,
     params: {},
+    query: {},
+    save: (operations) => repo.commit(operations),
     body: undefined,
   })
   return { ...app, repo, buildContext }

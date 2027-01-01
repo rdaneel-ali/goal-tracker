@@ -5,7 +5,7 @@ import { GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dyn
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import { DynamoStore } from '../src/dynamo-store.ts'
 import { MemoryStore } from '../src/memory-store.ts'
-import { WriteConflictError } from '../src/store.ts'
+import { NotSavedError, WriteConflictError } from '../src/store.ts'
 import type { Key } from '../src/store.ts'
 
 const FIRST_KEY: Key = { pk: 'USER#1', sk: 'BUCKET#1' }
@@ -92,7 +92,7 @@ test('dynamo store: builds the conditional transaction', async () => {
   ])
 })
 
-test('dynamo store: a lost race becomes WriteConflictError, and any other failure passes through', async () => {
+test('dynamo store: a lost race and any other cancelled write are certain not to be saved; other failures pass through', async () => {
   const createCancellation = (code: string) =>
     new TransactionCanceledException({
       message: 'cancelled',
@@ -104,7 +104,9 @@ test('dynamo store: a lost race becomes WriteConflictError, and any other failur
     await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), WriteConflictError)
   }
   const { store } = createFakeDynamo([createCancellation('ValidationError'), new Error('network')])
-  await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), TransactionCanceledException)
+  await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), (error) => {
+    return error instanceof NotSavedError && !(error instanceof WriteConflictError)
+  })
   await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), /network/)
 })
 

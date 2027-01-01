@@ -2,12 +2,12 @@ import type { Bucket, Goal, IsoTimestamp } from '@goal-tracker/shared/types'
 import { createNotFoundError } from './errors.ts'
 import type { PriceWatchDeps } from './price-watch-client.ts'
 import type { Repository } from './repository.ts'
+import type { WriteOperation } from './store.ts'
 
 // The side effects the handlers need, injected so tests can control them.
 export interface Deps {
   repo: Repository
   clock: () => Date
-  newId: () => string
   priceWatch: PriceWatchDeps
 }
 
@@ -16,7 +16,10 @@ export interface RequestContext {
   userId: string
   now: IsoTimestamp
   params: Readonly<Record<string, string>>
+  query: Readonly<Record<string, string | undefined>>
   body: string | undefined
+  // For every write the user asked for. A failure can then say whether anything may have been saved.
+  save: (operations: readonly WriteOperation[]) => Promise<void>
 }
 
 export interface HandlerResult {

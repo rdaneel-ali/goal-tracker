@@ -17,6 +17,8 @@ export const UNKNOWN_ID = '00000000-0000-4000-8000-0000000000ff'
 // Lets a test change the data between a handler's reads and its write, as a second tab would.
 export class RacingStore extends MemoryStore {
   beforeTransact: (() => Promise<unknown>) | undefined
+  // Runs once, after a write is saved. A failure here is an answer that got lost.
+  afterTransact: (() => Promise<unknown>) | undefined
   // The same, but between two reads: runs once, after the first read whose sort key or prefix matches.
   afterRead: { skPrefix: string; runRace: () => Promise<unknown> } | undefined
 
@@ -44,6 +46,9 @@ export class RacingStore extends MemoryStore {
     this.beforeTransact = undefined
     await runRace?.()
     await super.transact(operations)
+    const loseAnswer = this.afterTransact
+    this.afterTransact = undefined
+    await loseAnswer?.()
   }
 }
 
@@ -64,8 +69,36 @@ export function makeEvent(
   userId = USER,
   groups?: string | string[],
 ): ApiEvent {
+  const { pathname, searchParams } = new URL(path, 'http://localhost')
   const claims = { sub: userId, 'cognito:groups': groups }
-  return { rawPath: path, body, requestContext: { http: { method }, authorizer: { jwt: { claims } } } }
+  return {
+    rawPath: pathname,
+    queryStringParameters: Object.fromEntries(searchParams),
+    body,
+    requestContext: { http: { method }, authorizer: { jwt: { claims } } },
+  }
+}
+
+// The stored record a path names, or null for a path that names none.
+function findRecordKey(path: string, userId: string): Key | null {
+  const [, kind, id = '', child, entryId = ''] = path.split('/').filter((segment) => segment !== '')
+  const pk = `USER#${userId}`
+  if (kind === 'settings') return { pk, sk: 'SETTINGS' }
+  if (kind === 'connectors') return { pk: 'CONFIG', sk: 'CONNECTOR#price_watch' }
+  if (kind === 'goals') return { pk, sk: `GOAL#${id}` }
+  if (kind !== 'buckets') return null
+  return { pk, sk: child === 'entries' ? `ENTRY#${id}#${entryId}` : `BUCKET#${id}` }
+}
+
+function findCreatedIdField(method: string, path: string): string | null {
+  if (method !== 'POST') return null
+  if (path === '/api/buckets') return 'bucket_id'
+  if (path === '/api/goals') return 'goal_id'
+  return path.endsWith('/entries') ? 'entry_id' : null
+}
+
+function takesVersion(method: string, path: string): boolean {
+  return ['PATCH', 'PUT', 'DELETE'].includes(method) || /\/(connect|complete|cancel)$/.test(path)
 }
 
 export function createTestApp(store = new RacingStore(), priceWatch = createFakePriceWatch()) {
@@ -74,12 +107,37 @@ export function createTestApp(store = new RacingStore(), priceWatch = createFake
   const handleEvent: (event: ApiEvent) => Promise<ApiResponse> = createHandler({
     repo: new Repository(store),
     clock: () => new Date(currentTime),
-    newId: () => makeId(++idCount),
     priceWatch: priceWatch.deps,
   })
 
-  // The caller names the body type it expects, as the web app would.
+  // Adds what the web app always sends, unless the test sets it: a new record's ID, and the version of the record as
+  // it is now, as if its screen had just loaded.
+  async function completeRequest(method: string, path: string, body: unknown, userId: string) {
+    const isObject = typeof body === 'object' && body !== null
+    const idField = findCreatedIdField(method, path)
+    if (idField !== null && isObject) return { path, body: { [idField]: makeId(++idCount), ...body } }
+    if (!takesVersion(method, path) || (body !== undefined && !isObject)) return { path, body }
+    const key = findRecordKey(path, userId)
+    // Straight from the memory store, so a race that waits for the handler's reads isn't set off here.
+    const record = key && (await MemoryStore.prototype.get.call(store, key))
+    const version = (record?.['updated_at'] ?? (path === '/api/settings' ? null : START_TIME)) as string | null
+    if (method !== 'DELETE') return { path, body: { expected_updated_at: version, ...body } }
+    return { path: path.includes('?') ? path : `${path}?expected_updated_at=${version}`, body }
+  }
+
   async function call<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    userId = USER,
+    groups?: string,
+  ): Promise<CallResult<T>> {
+    const request = await completeRequest(method, path, body, userId)
+    return callExactly<T>(method, request.path, request.body, userId, groups)
+  }
+
+  // Sends only what the test gives. The caller names the body type it expects, as the web app would.
+  async function callExactly<T>(
     method: string,
     path: string,
     body?: unknown,
@@ -105,6 +163,7 @@ export function createTestApp(store = new RacingStore(), priceWatch = createFake
   return {
     store,
     call,
+    callExactly,
     callAdmin,
     handleEvent,
     priceWatch,

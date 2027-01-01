@@ -20,13 +20,13 @@ const ENTRY: Entry = {
 test('changing an entry date updates it in place, under the same key', () => {
   const operation = replaceEntry(ENTRY, { ...ENTRY, date: '2026-10-01', updated_at: LATER_TIME })
   assert.equal(operation.type, 'put')
-  assert.deepEqual(operation.key, insertEntry(ENTRY).key)
+  assert.deepEqual(operation.key, insertEntry(ENTRY)[0]?.key)
   assert.deepEqual(operation.condition, { type: 'unchanged', updatedAt: START_TIME })
 })
 
 test('an entry is found by its own ID, and only in its bucket and for its user', async () => {
   const repo = new Repository(new MemoryStore())
-  await repo.commit([insertEntry(ENTRY)])
+  await repo.commit(insertEntry(ENTRY))
   assert.deepEqual(await repo.getEntry(USER, 'b1', 'e1'), ENTRY)
   assert.equal(await repo.getEntry(USER, 'b2', 'e1'), null)
   assert.equal(await repo.getEntry(OTHER_USER, 'b1', 'e1'), null)

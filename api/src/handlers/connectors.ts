@@ -6,8 +6,8 @@ import { createPriceWatchClient, PriceWatchError } from '../price-watch-client.t
 import type { FailureKind } from '../price-watch-client.ts'
 import { insertConnector, replaceConnector } from '../repository.ts'
 import { parseCreateConnector, parseUpdateConnector } from '../requests/connectors.ts'
-import { WriteConflictError } from '../store.ts'
 import { findUpdateTime } from '../update-time.ts'
+import { hasSameDetails, needsWrite } from '../versions.ts'
 
 const UNASKED_KINDS: readonly FailureKind[] = ['key_timeout', 'key_unavailable', 'out_of_time']
 
@@ -24,19 +24,22 @@ export const listConnectors: RouteHandler = async (ctx) => {
 
 export const createConnector: RouteHandler = async (ctx) => {
   const request = parseCreateConnector(ctx.body)
-  const connector: Connector = { ...request, connector_id: request.type, created_at: ctx.now, updated_at: ctx.now }
-  try {
-    await ctx.deps.repo.commit([insertConnector(connector)])
-  } catch (e) {
-    if (e instanceof WriteConflictError) throw createConflictError('connector_exists', 'The connector already exists.')
-    throw e
+  const saved = await ctx.deps.repo.getConnector()
+  if (saved !== null) {
+    if (hasSameDetails(saved, request, ['type', 'name', 'base_url', 'key_parameter', 'enabled'])) {
+      return { status: 200, body: saved }
+    }
+    throw createConflictError('connector_exists', 'The connector already exists. Reload to see it, then edit it there.')
   }
+  const connector: Connector = { ...request, connector_id: request.type, created_at: ctx.now, updated_at: ctx.now }
+  await ctx.save([insertConnector(connector)])
   return { status: 201, body: connector }
 }
 
 export const updateConnector: RouteHandler = async (ctx) => {
-  const changes = parseUpdateConnector(ctx.body)
+  const { expected_updated_at: expectedUpdatedAt, ...changes } = parseUpdateConnector(ctx.body)
   const connector = await requireConnector(ctx)
+  if (!needsWrite(connector, expectedUpdatedAt, changes)) return { status: 200, body: connector }
   const hasNewAddress = (changes.base_url ?? connector.base_url) !== connector.base_url
   // The key goes wherever base_url points, so sending it to a new address must be a deliberate choice.
   if (hasNewAddress && changes.key_parameter === undefined) {
@@ -49,7 +52,7 @@ export const updateConnector: RouteHandler = async (ctx) => {
     ...(isRepointed ? { last_test_at: null, last_test_ok: null } : {}),
     updated_at: findUpdateTime(ctx.now, connector),
   })
-  await ctx.deps.repo.commit([replaceConnector(connector, updatedConnector)])
+  await ctx.save([replaceConnector(connector, updatedConnector)])
   return { status: 200, body: updatedConnector }
 }
 
@@ -70,6 +73,6 @@ export const testConnector: RouteHandler = async (ctx) => {
     last_test_ok: isAnswering,
     updated_at: findUpdateTime(ctx.now, connector),
   }
-  await ctx.deps.repo.commit([replaceConnector(connector, testedConnector)])
+  await ctx.save([replaceConnector(connector, testedConnector)])
   return { status: 200, body: testedConnector }
 }

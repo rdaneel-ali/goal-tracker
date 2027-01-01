@@ -1,3 +1,4 @@
+import { SAVE_UNKNOWN_MESSAGE } from '@goal-tracker/shared/api'
 import type { ErrorCode } from '@goal-tracker/shared/api'
 
 export class HttpError extends Error {
@@ -22,6 +23,17 @@ export function createNotFoundError(message: string): HttpError {
 
 export function createConflictError(code: ErrorCode, message: string): HttpError {
   return new HttpError(409, code, message)
+}
+
+export function createEditConflictError(): HttpError {
+  return createConflictError(
+    'edit_conflict',
+    'This changed after you opened it, so nothing was saved. Reload to see the latest, then try again.',
+  )
+}
+
+export function createSaveUnknownError(): HttpError {
+  return new HttpError(500, 'save_unknown', SAVE_UNKNOWN_MESSAGE)
 }
 
 export function createForbiddenError(): HttpError {

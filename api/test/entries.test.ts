@@ -104,13 +104,14 @@ test('editing an entry refuses bad input', async () => {
   }
 })
 
-test('deleting an entry removes it, and a second delete is 404', async () => {
+test('deleting an entry removes it, and deleting it again is fine', async () => {
   const app = createTestApp()
   const { bucket_id: bucketId } = await app.addBucket()
   const { entry_id: entryId } = await app.addEntry(bucketId)
   const path = `/api/buckets/${bucketId}/entries/${entryId}`
   assert.equal((await app.call('DELETE', path)).status, 204)
-  assert.equal((await app.call('DELETE', path)).status, 404)
+  assert.equal((await app.call('DELETE', path)).status, 204)
+  assert.equal((await app.call('DELETE', `/api/buckets/${bucketId}/entries/${UNKNOWN_ID}`)).status, 404)
   assert.equal((await app.call<BucketDetail>('GET', `/api/buckets/${bucketId}`)).body.balance, 0)
 })
 
