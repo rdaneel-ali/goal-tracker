@@ -1,5 +1,5 @@
 import { compareText } from './sorting.ts'
-import { WriteConflictError } from './store.ts'
+import { DataChangedError } from './store.ts'
 import type { Condition, Key, Store, StoredItem, WriteOperation } from './store.ts'
 
 const KEY_SEPARATOR = '\u0000'
@@ -27,6 +27,15 @@ export class MemoryStore implements Store {
     return Promise.resolve(found ? structuredClone(found.item) : null)
   }
 
+  // A transaction here is never half done.
+  getSettled(keys: readonly Key[]): Promise<(StoredItem | null)[]> {
+    if (new Set(keys.map(buildMapKey)).size !== keys.length) {
+      return Promise.reject(new Error('Transaction reads the same item twice'))
+    }
+    const items = keys.map((key) => this.items.get(buildMapKey(key))?.item ?? null)
+    return Promise.resolve(structuredClone(items))
+  }
+
   query(pk: string, skPrefix: string): Promise<StoredItem[]> {
     const matches = [...this.items.values()]
       .filter(({ key }) => key.pk === pk && key.sk.startsWith(skPrefix))
@@ -43,7 +52,7 @@ export class MemoryStore implements Store {
       ({ key, condition }) =>
         condition === undefined || isConditionMet(this.items.get(buildMapKey(key))?.item, condition),
     )
-    if (!canCommit) return Promise.reject(new WriteConflictError())
+    if (!canCommit) return Promise.reject(new DataChangedError())
     for (const operation of operations) {
       const mapKey = buildMapKey(operation.key)
       if (operation.type === 'put') {

@@ -4,7 +4,7 @@ import type { TestContext } from 'node:test'
 import { SAVE_UNKNOWN_MESSAGE } from '@goal-tracker/shared/api'
 import type { ApiError, BucketDetail, GoalView } from '@goal-tracker/shared/api'
 import type { Connector, Entry, Settings } from '@goal-tracker/shared/types'
-import { NotSavedError } from '../src/store.ts'
+import { DataChangedError, NotSavedError } from '../src/store.ts'
 import type { StoredItem } from '../src/store.ts'
 import { createTestApp, LATER_TIME, makeId, readErrorCode, START_TIME, TODAY, USER } from './helpers.ts'
 
@@ -232,7 +232,12 @@ for (const { name, prepare, makeOutdated } of SAVE_CASES) {
     const request = await prepare(app)
     const before = await readEverything(app)
     const failures: [string, () => void][] = [
-      ['read fails', () => t.mock.method(app.store, 'get', () => Promise.reject(new Error('down')), { times: 1 })],
+      [
+        'read fails',
+        () => {
+          app.store.failReads = true
+        },
+      ],
       [
         'write refused',
         () => {
@@ -243,11 +248,37 @@ for (const { name, prepare, makeOutdated } of SAVE_CASES) {
     for (const [label, breakStore] of failures) {
       breakStore()
       const failed = await send(app, request)
+      app.store.failReads = false
       assert.equal(failed.status, 500, label)
       assert.equal(readErrorCode(failed), 'internal', label)
       assert.match((failed.body as ApiError).error.message, /nothing was saved\. Try again\./, label)
       assert.deepEqual(await readEverything(app), before, label)
     }
+  })
+
+  test(`${name}: a save that collides with another one is tried again by itself`, async () => {
+    const app = createTestApp()
+    const request = await prepare(app)
+    app.setTime(LATER_TIME)
+    app.store.beforeTransact = () => Promise.reject(new DataChangedError())
+    const result = await send(app, request)
+    assert.ok(result.status < 300, JSON.stringify(result.body))
+    const saved = await readEverything(app)
+    const repeated = await send(app, request)
+    assert.deepEqual(repeated.body, result.body)
+    assert.deepEqual(await readEverything(app), saved)
+  })
+
+  test(`${name}: once saved, a database that stops answering can't make it look failed`, async (t) => {
+    silenceErrors(t)
+    const app = createTestApp()
+    const request = await prepare(app)
+    app.store.afterTransact = () => {
+      app.store.failReads = true
+      return Promise.resolve()
+    }
+    const result = await send(app, request)
+    assert.ok(result.status < 300, JSON.stringify(result.body))
   })
 
   if (makeOutdated === undefined) continue
@@ -335,7 +366,7 @@ test('a double tap that overlaps saves one entry', async () => {
   const path = `/api/buckets/${bucketId}/entries`
   const body = { entry_id: NEW_ID, type: 'deposit', amount: 5, date: TODAY }
   app.store.beforeTransact = () => app.callExactly('POST', path, body)
-  await app.callExactly('POST', path, body)
+  assert.equal((await app.callExactly('POST', path, body)).status, 200)
   assert.equal((await app.call<BucketDetail>('GET', `/api/buckets/${bucketId}`)).body.balance, 5)
 })
 
@@ -347,4 +378,91 @@ test('a goal that became active is not cancelled from a screen that still shows 
   const cancel = buildGoalAction(goal, 'cancel')
   assert.equal(readErrorCode(await send(app, cancel)), 'edit_conflict')
   assert.equal((await app.call<GoalView>('GET', `/api/goals/${goal.goal_id}`)).body.goal.status, 'active')
+})
+
+test('a goal with a price watch: once saved, a database that stops answering only costs it the price', async (t) => {
+  silenceErrors(t)
+  const app = createTestApp()
+  await app.callAdmin('POST', '/api/connectors', CONNECTOR)
+  const goal = await addActiveGoal(app)
+  app.store.afterTransact = () => {
+    app.store.failReads = true
+    return Promise.resolve()
+  }
+  const result = await app.callExactly<GoalView>('PATCH', `/api/goals/${goal.goal_id}`, {
+    expected_updated_at: goal.updated_at,
+    linked_item: { price_watch_id: 'w_01' },
+  })
+  assert.equal(result.status, 200, JSON.stringify(result.body))
+  assert.equal(result.body.goal.linked_item?.price_watch_id, 'w_01')
+})
+
+test('a save that keeps colliding stops after 5 tries and says nothing was saved', async (t) => {
+  silenceErrors(t)
+  const app = createTestApp()
+  const { bucket_id: bucketId } = await app.addBucket()
+  const before = await readEverything(app)
+  const transact = t.mock.method(app.store, 'transact', () => Promise.reject(new DataChangedError()))
+  const body = { entry_id: NEW_ID, type: 'deposit', amount: 5, date: TODAY }
+  const result = await app.callExactly('POST', `/api/buckets/${bucketId}/entries`, body)
+  assert.equal(result.status, 503)
+  assert.equal(readErrorCode(result), 'try_again')
+  assert.equal(transact.mock.callCount(), 5)
+  assert.deepEqual(await readEverything(app), before)
+})
+
+test('a balance always belongs to the bucket it is shown with, whenever an entry arrives', async () => {
+  const paths = ['/api/buckets', '/api/goals', '/api/buckets/:bucket', '/api/goals/:goal']
+  for (const path of paths) {
+    for (const skPrefix of ['BUCKET#', 'ENTRY#']) {
+      const label = `${path} after ${skPrefix}`
+      const app = createTestApp()
+      const goal = await addActiveGoal(app)
+      const bucketId = goal.bucket_id ?? ''
+      app.store.afterRead = { skPrefix, runRace: () => app.addEntry(bucketId, { amount: 700 }) }
+      const result = await app.call<unknown>('GET', path.replace(':bucket', bucketId).replace(':goal', goal.goal_id))
+      assert.equal(result.status, 200, label)
+      const view = (Array.isArray(result.body) ? result.body[0] : result.body) as Partial<BucketDetail & GoalView>
+      const saved = await app.call<BucketDetail>('GET', `/api/buckets/${bucketId}`)
+      assert.equal(view.balance ?? view.stats?.balance, 700, label)
+      assert.deepEqual(view.bucket, saved.body.bucket, label)
+    }
+  }
+})
+
+test('completing a goal again after a collision keeps the price that was already confirmed', async () => {
+  const app = createTestApp()
+  await app.callAdmin('POST', '/api/connectors', CONNECTOR)
+  const bucket = await app.addBucket()
+  await app.addEntry(bucket.bucket_id, { amount: 150_000 })
+  const goal = await addGoal(app, {
+    target_amount: 199_900,
+    bucket_id: bucket.bucket_id,
+    linked_item: { price_watch_id: 'w_01' },
+  })
+  app.setTime('2026-11-14T20:00:00.000Z')
+  app.priceWatch.requests.length = 0
+  app.store.beforeTransact = () => {
+    // The price is saved first, in its own write. The next write is the goal's.
+    app.store.beforeTransact = () => {
+      app.setTime('2026-11-14T20:00:30.000Z') // no time left to ask Price Watch again
+      return Promise.reject(new DataChangedError())
+    }
+    return Promise.resolve()
+  }
+  const result = await send(app, buildGoalAction(goal, 'complete'))
+  assert.equal(result.status, 200, JSON.stringify(result.body))
+  assert.equal((result.body as GoalView).goal.completion_reason, 'price_covered')
+  assert.equal(app.priceWatch.requests.length, 1)
+})
+
+test('a page whose data keeps changing says it could not be loaded, and leaves a trace', async (t) => {
+  const logError = t.mock.method(console, 'error', () => undefined)
+  const app = createTestApp()
+  await app.addBucket()
+  t.mock.method(app.store, 'getSettled', () => Promise.reject(new DataChangedError()))
+  const result = await app.callExactly<ApiError>('GET', '/api/buckets')
+  assert.deepEqual([result.status, readErrorCode(result)], [503, 'try_again'])
+  assert.match(result.body.error.message, /couldn't be loaded/)
+  assert.equal(logError.mock.callCount(), 1)
 })

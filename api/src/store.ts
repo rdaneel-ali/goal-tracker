@@ -25,18 +25,29 @@ export class NotSavedError extends Error {
   }
 }
 
-// Rejected because the data changed since it was read, or because another transaction was writing the same item.
-export class WriteConflictError extends NotSavedError {
+// Nothing was written, and the same request can work a moment later, so it can safely run again from the start.
+export class RetryableError extends NotSavedError {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RetryableError'
+  }
+}
+
+// The data changed since it was read, or another transaction is writing it right now.
+export class DataChangedError extends RetryableError {
   constructor() {
     super('The data changed since it was read')
-    this.name = 'WriteConflictError'
+    this.name = 'DataChangedError'
   }
 }
 
 export interface Store {
   get(key: Key): Promise<StoredItem | null>
+  // In the order of `keys`, which must differ. Unlike `get` and `query`, never sees part of a transaction: throws
+  // DataChangedError while one is writing any of these items.
+  getSettled(keys: readonly Key[]): Promise<(StoredItem | null)[]>
   // Every item under `pk` whose sort key starts with `skPrefix`, in sort key order.
   query(pk: string, skPrefix: string): Promise<StoredItem[]>
-  // All-or-nothing. Throws WriteConflictError when any condition fails, and see NotSavedError for the rest.
+  // All-or-nothing. Throws DataChangedError when any condition fails, and see NotSavedError for the rest.
   transact(operations: readonly WriteOperation[]): Promise<void>
 }

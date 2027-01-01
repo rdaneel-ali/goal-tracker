@@ -207,17 +207,17 @@ test('changing base_url or key_parameter drops the old test result; a rename kee
   }
 })
 
-test('a test result for a connector that changed meanwhile is 409 and not stored', async () => {
+test('a connector that moves while it is being tested is tested again at its new address', async () => {
   const app = createTestApp()
   await app.callAdmin('POST', PATH, NEW_CONNECTOR)
   app.setTime(LATER_TIME)
   const move = { base_url: 'https://other.example.com', key_parameter: KEY_PARAMETER }
   app.store.beforeTransact = () => app.callAdmin('PATCH', ONE_PATH, move)
   const result = await app.callAdmin('POST', `${ONE_PATH}/test`)
-  assert.equal(result.status, 409)
-  assert.equal(readErrorCode(result), 'edit_conflict')
+  assert.equal(result.status, 200)
   const [stored] = (await app.callAdmin<Connector[]>('GET', PATH)).body
-  assert.equal(stored?.last_test_ok, undefined)
+  assert.deepEqual([stored?.base_url, stored?.last_test_ok], [move.base_url, true])
+  assert.ok(app.priceWatch.requests.at(-1)?.url.startsWith(move.base_url))
 })
 
 test('connector writes at the same moment as the last one still get their own updated_at', async () => {

@@ -160,6 +160,12 @@ export class Repository {
     return (await this.store.get(buildBucketKey(userId, bucketId))) as Bucket | null
   }
 
+  // In the order of `bucketIds`, and never part of a write that is still under way (see Store.getSettled).
+  async getBuckets(userId: string, bucketIds: readonly string[]): Promise<(Bucket | null)[]> {
+    const keys = bucketIds.map((bucketId) => buildBucketKey(userId, bucketId))
+    return (await this.store.getSettled(keys)) as (Bucket | null)[]
+  }
+
   async listGoals(userId: string): Promise<Goal[]> {
     return (await this.store.query(buildUserPk(userId), GOAL_PREFIX)) as unknown as Goal[]
   }

@@ -1,9 +1,10 @@
+import { setTimeout as wait } from 'node:timers/promises'
 import type { ApiError } from '@goal-tracker/shared/api'
 import { isAdmin } from './admin.ts'
-import type { Deps } from './context.ts'
-import { createEditConflictError, createForbiddenError, createSaveUnknownError, HttpError } from './errors.ts'
+import type { Deps, HandlerResult } from './context.ts'
+import { createForbiddenError, createSaveUnknownError, createTryAgainError, HttpError } from './errors.ts'
 import { findRoute } from './router.ts'
-import { NotSavedError, WriteConflictError } from './store.ts'
+import { NotSavedError, RetryableError } from './store.ts'
 import type { WriteOperation } from './store.ts'
 
 // The slice of an API Gateway HTTP API (payload format 2.0) event this API reads.
@@ -23,6 +24,11 @@ export interface ApiResponse {
   headers: Record<string, string>
   body?: string
 }
+
+// How often a request may run when its data keeps changing or the database is busy, and how long it first waits. Waits double, and vary so
+// that two requests in each other's way don't stay in step.
+const MAX_ATTEMPTS = 5
+const FIRST_WAIT_MILLISECONDS = 20
 
 const BASE_HEADERS = { 'Cache-Control': 'no-store' }
 // Half of Lambda's 6 MB response limit: room to act on the warning, and for the escaping Lambda adds.
@@ -51,15 +57,16 @@ function buildErrorResponse(error: HttpError): ApiResponse {
 
 function convertToHttpError(error: unknown, method: string, mayBeSaved: boolean): HttpError {
   if (error instanceof HttpError) return error
-  if (error instanceof WriteConflictError) return createEditConflictError()
   // Log what failed, never the request, and send the client nothing about it.
   console.error('Unhandled error', error instanceof Error ? error.stack : 'unknown')
   if (mayBeSaved) return createSaveUnknownError()
-  const message =
-    method === 'GET'
-      ? "This couldn't be loaded. Nothing was changed. Try again."
-      : "This couldn't be finished, so nothing was saved. Try again."
-  return new HttpError(500, 'internal', message)
+  const isRetryable = error instanceof RetryableError
+  if (method === 'GET') {
+    const message = "This couldn't be loaded. Nothing was changed. Try again."
+    return isRetryable ? new HttpError(503, 'try_again', message) : new HttpError(500, 'internal', message)
+  }
+  if (isRetryable) return createTryAgainError()
+  return new HttpError(500, 'internal', "This couldn't be finished, so nothing was saved. Try again.")
 }
 
 // The user comes only from the verified token claims. A request without one never reaches a handler.
@@ -72,6 +79,22 @@ function readUserId(event: ApiEvent): string {
 function readBody(event: ApiEvent): string | undefined {
   if (event.body === undefined) return undefined
   return event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body
+}
+
+// Runs a request again when its data changed under it, as when two saves collide, or the database was too busy. The new run reads everything afresh,
+// so it only saves what still holds then. Never after a save that worked, or that may have.
+async function runUntilSettled(
+  run: () => Promise<HandlerResult>,
+  canRunAgain: () => boolean,
+  attempt = 1,
+): Promise<HandlerResult> {
+  try {
+    return await run()
+  } catch (e) {
+    if (!(e instanceof RetryableError) || !canRunAgain() || attempt === MAX_ATTEMPTS) throw e
+    await wait(FIRST_WAIT_MILLISECONDS * 2 ** (attempt - 1) * (0.5 + Math.random()))
+    return runUntilSettled(run, canRunAgain, attempt + 1)
+  }
 }
 
 export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiResponse> {
@@ -93,7 +116,8 @@ export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiRespo
       if (isAdminOnly && !isAdmin(event.requestContext.authorizer?.jwt?.claims?.['cognito:groups'])) {
         throw createForbiddenError()
       }
-      const result = await handler({
+      // The same for every run, so the limit on waiting for Price Watch covers them all together.
+      const ctx = {
         deps,
         userId,
         now: deps.clock().toISOString(),
@@ -101,7 +125,11 @@ export function createHandler(deps: Deps): (event: ApiEvent) => Promise<ApiRespo
         query: event.queryStringParameters ?? {},
         save,
         body: readBody(event),
-      })
+      }
+      const result = await runUntilSettled(
+        () => handler(ctx),
+        () => !mayBeSaved,
+      )
       const response = buildResponse(result.status, result.body)
       warnIfLarge(response, `${method} ${pattern}`)
       return response

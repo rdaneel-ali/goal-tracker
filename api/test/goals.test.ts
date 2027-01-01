@@ -248,11 +248,13 @@ test('the list makes the same number of reads for any number of goals', async (t
   await addConnectedGoal(app)
   const get = t.mock.method(app.store, 'get')
   const query = t.mock.method(app.store, 'query')
+  const getSettled = t.mock.method(app.store, 'getSettled')
   const countReads = async () => {
     get.mock.resetCalls()
     query.mock.resetCalls()
+    getSettled.mock.resetCalls()
     await app.call('GET', '/api/goals')
-    return [get.mock.callCount(), query.mock.callCount()]
+    return [get, query, getSettled].map((read) => read.mock.callCount())
   }
   const readsForOne = await countReads()
   await addConnectedGoal(app)
@@ -488,14 +490,14 @@ test('two goals racing for one bucket: the loser is not connected or not created
   app.setTime(LATER_TIME)
   app.store.beforeTransact = () => addGoal(app, { name: 'Winner', bucket_id: bucketId })
   const connect = await app.call('POST', `/api/goals/${loser.goal_id}/connect`, { bucket_id: bucketId })
-  assert.equal(readErrorCode(connect), 'edit_conflict')
+  assert.equal(readErrorCode(connect), 'bucket_not_available')
   assert.equal((await readGoal(app, loser.goal_id)).goal.status, 'planned')
 
   const { bucket_id: otherBucketId } = await app.addBucket('Other')
   app.setTime(TEN_DAYS_LATER)
   app.store.beforeTransact = () => addGoal(app, { name: 'Second winner', bucket_id: otherBucketId })
   const request = { name: 'Second loser', target_amount: 100, bucket_id: otherBucketId }
-  assert.equal(readErrorCode(await app.call('POST', '/api/goals', request)), 'edit_conflict')
+  assert.equal(readErrorCode(await app.call('POST', '/api/goals', request)), 'bucket_not_available')
   const { body } = await app.call<GoalView[]>('GET', '/api/goals')
   assert.deepEqual(
     body.map((view) => view.goal.name),
@@ -503,7 +505,7 @@ test('two goals racing for one bucket: the loser is not connected or not created
   )
 })
 
-test('an entry added during a connect, complete or cancel fails it, so no balance is stale', async () => {
+test('an entry added during a connect, complete or cancel counts in the balance it records', async () => {
   for (const action of ['connect', 'complete', 'cancel']) {
     const app = createTestApp()
     const { bucket_id: bucketId } = await app.addBucket()
@@ -511,11 +513,11 @@ test('an entry added during a connect, complete or cancel fails it, so no balanc
     app.setTime(LATER_TIME)
     app.store.beforeTransact = () => app.addEntry(bucketId)
     const body = action === 'connect' ? { bucket_id: bucketId } : undefined
-    const result = await app.call('POST', `/api/goals/${goal.goal_id}/${action}`, body)
-    assert.equal(readErrorCode(result), 'edit_conflict', action)
+    const result = await app.call<GoalView>('POST', `/api/goals/${goal.goal_id}/${action}`, body)
+    assert.equal(result.status, 200, action)
     const after = await readGoal(app, goal.goal_id)
-    assert.equal(after.goal.status, goal.status, action)
-    assert.equal(after.goal.final_balance, undefined, action)
+    assert.deepEqual(after.goal, result.body.goal, action)
+    assert.equal(action === 'connect' ? after.goal.start_balance : after.goal.final_balance, 10_000, action)
   }
 })
 
@@ -547,15 +549,16 @@ test('a planned goal connected while it is being cancelled stays connected', asy
   assert.equal((await readGoal(app, goal.goal_id)).goal.status, 'active')
 })
 
-test('a goal closed between reading it and reading its bucket is a conflict, not a crash', async () => {
+test('a goal closed between reading it and reading its bucket stays as it was closed', async () => {
   for (const action of ['complete', 'cancel']) {
     const app = createTestApp()
     const { goalId } = await addConnectedGoal(app)
     app.setTime(LATER_TIME)
     app.store.afterRead = { skPrefix: 'GOAL#', runRace: () => app.call('POST', `/api/goals/${goalId}/cancel`) }
     const result = await app.call('POST', `/api/goals/${goalId}/${action}`)
-    assert.equal(result.status, 409, action)
-    assert.equal(readErrorCode(result), 'edit_conflict', action)
+    if (action === 'cancel') assert.equal(result.status, 200)
+    else assert.equal(readErrorCode(result), 'goal_closed')
+    assert.equal((await readGoal(app, goalId)).goal.status, 'cancelled', action)
   }
 })
 
@@ -597,10 +600,7 @@ test('a goal closed while it is being read never shows as active on a bucket tha
     for (const [method, isList] of [
       ['GET', false],
       ['GET', true],
-      ['PATCH', false],
     ] as const) {
-      // A race right after PATCH reads the goal comes before its write, which is a conflict (tested above).
-      if (method === 'PATCH' && skPrefix === 'GOAL#') continue
       const label = `${method} ${isList ? 'list' : 'one'} after ${skPrefix}`
       const app = createTestApp()
       const { bucketId, goalId } = await addConnectedGoal(app, {}, 90_000)
@@ -610,8 +610,7 @@ test('a goal closed while it is being read never shows as active on a bucket tha
         await app.addEntry(bucketId, { type: 'withdrawal', amount: 90_000 })
       }
       app.store.afterRead = { skPrefix, runRace }
-      const body = method === 'PATCH' ? { name: 'New' } : undefined
-      const result = await app.call<GoalView | GoalView[]>(method, isList ? '/api/goals' : `/api/goals/${goalId}`, body)
+      const result = await app.call<GoalView | GoalView[]>(method, isList ? '/api/goals' : `/api/goals/${goalId}`)
       assert.equal(result.status, 200, label)
       const view = Array.isArray(result.body) ? result.body[0] : result.body
       assert.equal(app.store.afterRead, undefined, label)
@@ -621,15 +620,14 @@ test('a goal closed while it is being read never shows as active on a bucket tha
   }
 })
 
-test('a second Connect that overlaps the first asks for a reload, not for another bucket', async () => {
+test('a second Connect that overlaps the first succeeds without connecting twice', async () => {
   const app = createTestApp()
   const { goal } = await addGoal(app)
   const { bucket_id: bucketId } = await app.addBucket()
   const connect = () => app.call('POST', `/api/goals/${goal.goal_id}/connect`, { bucket_id: bucketId })
   app.store.afterRead = { skPrefix: 'GOAL#', runRace: connect }
   const second = await connect()
-  assert.equal(second.status, 409)
-  assert.equal(readErrorCode(second), 'edit_conflict')
+  assert.equal(second.status, 200)
   assert.equal((await readGoal(app, goal.goal_id)).goal.status, 'active')
 })
 

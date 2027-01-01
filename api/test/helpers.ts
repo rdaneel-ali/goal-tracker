@@ -22,10 +22,20 @@ export class RacingStore extends MemoryStore {
   // The same, but between two reads: runs once, after the first read whose sort key or prefix matches.
   afterRead: { skPrefix: string; runRace: () => Promise<unknown> } | undefined
 
+  // While set, every read fails, as when the database stops answering.
+  failReads = false
+
   override async get(key: Key): Promise<StoredItem | null> {
     const item = await super.get(key)
     await this.runReadRace(key.sk)
     return item
+  }
+
+  override async getSettled(keys: readonly Key[]): Promise<(StoredItem | null)[]> {
+    const items = await super.getSettled(keys)
+    if (this.failReads) throw new Error('down')
+    for (const key of keys) await this.runReadRace(key.sk)
+    return items
   }
 
   override async query(pk: string, skPrefix: string): Promise<StoredItem[]> {
@@ -35,6 +45,7 @@ export class RacingStore extends MemoryStore {
   }
 
   private async runReadRace(readKey: string): Promise<void> {
+    if (this.failReads) throw new Error('down')
     const race = this.afterRead
     if (race === undefined || !readKey.startsWith(race.skPrefix)) return
     this.afterRead = undefined

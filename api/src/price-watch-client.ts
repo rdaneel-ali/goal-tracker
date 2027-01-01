@@ -130,13 +130,29 @@ function convertToPriceWatchError(error: unknown): PriceWatchError {
   return new PriceWatchError(error instanceof SyntaxError ? 'bad_answer' : 'unreachable')
 }
 
+// What Price Watch already answered during this request. A request that runs again uses it, because by then there may
+// be too little time left to ask again, and a price that was confirmed must not turn into an unknown one.
+const answersByRequest = new WeakMap<RequestContext, Map<string, unknown>>()
+
+function readRequestAnswers(ctx: RequestContext): Map<string, unknown> {
+  const answers = answersByRequest.get(ctx) ?? new Map<string, unknown>()
+  answersByRequest.set(ctx, answers)
+  return answers
+}
+
 export function createPriceWatchClient(ctx: RequestContext, connector: Connector): PriceWatchClient {
   // The one place a failed call is logged: by kind only.
   async function requestAnswer<T>(path: string, parse: (value: unknown) => T | null): Promise<T> {
+    const url = `${connector.base_url}${path}`
+    const answers = readRequestAnswers(ctx)
+    const answerName = JSON.stringify([connector.key_parameter, url])
     try {
-      const key = await readRequestKey(ctx, connector.key_parameter)
-      const answer = parse(await fetchJson(ctx, `${connector.base_url}${path}`, key))
+      const body = answers.has(answerName)
+        ? answers.get(answerName)
+        : await fetchJson(ctx, url, await readRequestKey(ctx, connector.key_parameter))
+      const answer = parse(body)
       if (answer === null) throw new PriceWatchError('bad_answer')
+      answers.set(answerName, body)
       return answer
     } catch (e) {
       const failure = convertToPriceWatchError(e)

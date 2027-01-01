@@ -2,17 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { BucketDetail } from '@goal-tracker/shared/api'
 import type { Entry } from '@goal-tracker/shared/types'
-import {
-  createTestApp,
-  LATER_TIME,
-  makeId,
-  OTHER_USER,
-  readErrorCode,
-  START_TIME,
-  TODAY,
-  UNKNOWN_ID,
-  USER,
-} from './helpers.ts'
+import { createTestApp, LATER_TIME, makeId, OTHER_USER, START_TIME, TODAY, UNKNOWN_ID, USER } from './helpers.ts'
 
 test('a new entry is stored on the bucket with server-set fields', async () => {
   const app = createTestApp()
@@ -148,15 +138,15 @@ test('every entry write updates the bucket, so a balance read before it is known
   assert.equal(await readBucketTime(), '2026-11-15T00:00:00.000Z')
 })
 
-test('an entry write that races a bucket change is 409 and writes neither', async () => {
+test('an entry write that races a bucket change keeps both', async () => {
   const app = createTestApp()
   const { bucket_id: bucketId } = await app.addBucket()
   app.setTime(LATER_TIME)
   app.store.beforeTransact = () => app.call('PATCH', `/api/buckets/${bucketId}`, { name: 'Renamed' })
   const request = { type: 'deposit', amount: 100, date: TODAY }
-  const result = await app.call('POST', `/api/buckets/${bucketId}/entries`, request)
-  assert.equal(readErrorCode(result), 'edit_conflict')
+  const result = await app.call<Entry>('POST', `/api/buckets/${bucketId}/entries`, request)
+  assert.equal(result.status, 201)
   const { body } = await app.call<BucketDetail>('GET', `/api/buckets/${bucketId}`)
   assert.equal(body.bucket.name, 'Renamed')
-  assert.deepEqual(body.entries, [])
+  assert.deepEqual(body.entries, [result.body])
 })

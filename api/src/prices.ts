@@ -14,7 +14,7 @@ import { createPriceWatchClient, PriceWatchError } from './price-watch-client.ts
 import type { PriceWatchClient } from './price-watch-client.ts'
 import { insertPrice, replacePrice } from './repository.ts'
 import { compareText } from './sorting.ts'
-import { WriteConflictError } from './store.ts'
+import { DataChangedError } from './store.ts'
 import { findUpdateTime } from './update-time.ts'
 
 // Price Watch checks once a day, so asking on every page load would only slow the page down.
@@ -143,7 +143,7 @@ async function recordAnswer(
       await repo.commit([stored === null ? insertPrice(ctx.userId, next) : replacePrice(ctx.userId, stored, next)])
     } catch (e) {
       // Another request saved in between, so look again.
-      if (!(e instanceof WriteConflictError) || attemptsLeft === 1) throw e
+      if (!(e instanceof DataChangedError) || attemptsLeft === 1) throw e
       await saveAnswer(attemptsLeft - 1)
     }
   }

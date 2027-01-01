@@ -11,7 +11,7 @@ import { buildJsonResponse } from '../src/dev-price-watch.ts'
 import { createSsmKeyReader } from '../src/price-watch-client.ts'
 import { loadPriceViews } from '../src/prices.ts'
 import { buildPriceKey, Repository } from '../src/repository.ts'
-import { WriteConflictError } from '../src/store.ts'
+import { DataChangedError } from '../src/store.ts'
 import { createTestApp, LATER_TIME, makeId, readErrorCode, USER } from './helpers.ts'
 import type { RacingStore } from './helpers.ts'
 import { API_KEY, BASE_URL, KEY_PARAMETER, SAMPLE_BEST } from './price-watch-fake.ts'
@@ -666,7 +666,7 @@ test('a save that collides with another request is tried again', async (t) => {
   const transact = app.store.transact.bind(app.store)
   let attemptCount = 0
   app.store.transact = (operations) =>
-    ++attemptCount === 1 ? Promise.reject(new WriteConflictError()) : transact(operations)
+    ++attemptCount === 1 ? Promise.reject(new DataChangedError()) : transact(operations)
   await loadBestResponse(app.buildContext(), 'w_01')
   assert.equal(attemptCount, 2)
   assert.notEqual(await app.store.get(buildKey('w_01')), null)

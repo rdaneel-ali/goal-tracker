@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { TransactionCanceledException } from '@aws-sdk/client-dynamodb'
-import { GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
+import { GetCommand, QueryCommand, TransactGetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import { DynamoStore } from '../src/dynamo-store.ts'
 import { MemoryStore } from '../src/memory-store.ts'
-import { NotSavedError, WriteConflictError } from '../src/store.ts'
+import { DataChangedError, NotSavedError, RetryableError } from '../src/store.ts'
 import type { Key } from '../src/store.ts'
 
 const FIRST_KEY: Key = { pk: 'USER#1', sk: 'BUCKET#1' }
@@ -47,7 +47,7 @@ test('memory store: one failed condition rejects the whole transaction', async (
       { type: 'put', key: SECOND_KEY, item: {} },
       { type: 'put', key: FIRST_KEY, item: { updated_at: 'v2' }, condition },
     ])
-    await assert.rejects(attempt, WriteConflictError)
+    await assert.rejects(attempt, DataChangedError)
   }
   assert.equal(await store.get(SECOND_KEY), null)
   assert.deepEqual(await store.get(FIRST_KEY), original)
@@ -101,11 +101,11 @@ test('dynamo store: a lost race and any other cancelled write are certain not to
     })
   for (const code of ['ConditionalCheckFailed', 'TransactionConflict']) {
     const { store } = createFakeDynamo([createCancellation(code)])
-    await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), WriteConflictError)
+    await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), DataChangedError)
   }
   const { store } = createFakeDynamo([createCancellation('ValidationError'), new Error('network')])
   await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), (error) => {
-    return error instanceof NotSavedError && !(error instanceof WriteConflictError)
+    return error instanceof NotSavedError && !(error instanceof DataChangedError)
   })
   await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), /network/)
 })
@@ -130,4 +130,53 @@ test('dynamo store: reads are consistent, drop the key attributes and follow eve
   assert.deepEqual(firstPage.input.ExpressionAttributeValues, { ':pk': 'USER#1', ':prefix': 'BUCKET#' })
   assert.equal(firstPage.input.ExclusiveStartKey, undefined)
   assert.deepEqual(secondPage.input.ExclusiveStartKey, pageKey)
+})
+
+test('both stores: settled reads keep the order of the keys, with null for a missing item', async () => {
+  const memoryStore = new MemoryStore()
+  await memoryStore.transact([{ type: 'put', key: SECOND_KEY, item: { size: 2 } }])
+  const { store: dynamoStore, commands } = createFakeDynamo([
+    { Responses: [{}, { Item: { PK: 'USER#1', SK: 'BUCKET#2', size: 2 } }] },
+  ])
+  for (const store of [memoryStore, dynamoStore]) {
+    assert.deepEqual(await store.getSettled([FIRST_KEY, SECOND_KEY]), [null, { size: 2 }])
+    assert.deepEqual(await store.getSettled([]), [])
+  }
+  const [command] = commands
+  assert.equal(commands.length, 1)
+  assert.ok(command instanceof TransactGetCommand)
+  assert.deepEqual(command.input.TransactItems, [
+    { Get: { TableName: 'test-table', Key: { PK: 'USER#1', SK: 'BUCKET#1' } } },
+    { Get: { TableName: 'test-table', Key: { PK: 'USER#1', SK: 'BUCKET#2' } } },
+  ])
+})
+
+test('dynamo store: settled reads go 100 at a time, and a write under way is a change', async () => {
+  const keys = Array.from({ length: 101 }, (_, index) => ({ pk: 'USER#1', sk: `BUCKET#${index}` }))
+  const answers = [{ Responses: keys.slice(0, 100).map(({ sk }) => ({ Item: { sk } })) }, { Responses: [{}] }]
+  const { store, commands } = createFakeDynamo(answers)
+  const items = await store.getSettled(keys)
+  assert.deepEqual([items.length, items[99], items[100]], [101, { sk: 'BUCKET#99' }, null])
+  assert.equal(commands.length, 2)
+
+  const conflict = new TransactionCanceledException({
+    message: 'cancelled',
+    $metadata: {},
+    CancellationReasons: [{ Code: 'TransactionConflict' }],
+  })
+  await assert.rejects(createFakeDynamo([conflict]).store.getSettled([FIRST_KEY]), DataChangedError)
+  await assert.rejects(createFakeDynamo([{ Responses: [] }]).store.getSettled([FIRST_KEY]), /wrong number/)
+})
+
+test('dynamo store: a transaction refused because the database is busy can be tried again', async () => {
+  for (const code of ['ThrottlingError', 'ProvisionedThroughputExceeded']) {
+    const busy = new TransactionCanceledException({
+      message: 'cancelled',
+      $metadata: {},
+      CancellationReasons: [{ Code: code }],
+    })
+    const { store } = createFakeDynamo([busy, busy])
+    await assert.rejects(store.getSettled([FIRST_KEY]), RetryableError)
+    await assert.rejects(store.transact([{ type: 'delete', key: FIRST_KEY }]), RetryableError)
+  }
 })
